@@ -25,6 +25,7 @@ from fastmcp_seaworthy import (
     DynamicClientRegistration,
     build_host_router,
 )
+from fastmcp_seaworthy import _limits as limits_module
 from fastmcp_seaworthy import clients as clients_module
 
 BASE_URL = "https://mcp.example.com"
@@ -807,7 +808,7 @@ class TestRegistrationQuota:
 
     async def test_quota_resets_with_the_next_window(self, monkeypatch):
         now = 1_000_000 * 60.0
-        monkeypatch.setattr(clients_module, "_now", lambda: now)
+        monkeypatch.setattr(limits_module, "now", lambda: now)
         provider = ClientAllowlist(
             registration=policy(max_registrations_per_ip=1, quota_window_seconds=60)
         ).apply(make_provider())

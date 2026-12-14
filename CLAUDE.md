@@ -79,6 +79,25 @@ behavior.
   `PermissionError` (WinError 32). `start_provider` in
   `tests/test_store_restart.py` keeps the cull from running so the tests stay
   deterministic. Not reported upstream yet as of 2026-12-14.
+- **Token-state hardening on `OAuthProxy`.** `OAuthHardening.apply`
+  (`hardening.py`) sets `_fastmcp_access_token_expiry_seconds`, enables
+  `revocation_options` without an upstream revocation endpoint, enforces a
+  shorter authorization code lifetime from `_code_store`'s `created_at`
+  (FastMCP's `DEFAULT_AUTH_CODE_EXPIRY_SECONDS` is a module constant), and
+  wraps `load_refresh_token`/`exchange_refresh_token` with a replay window,
+  lock and reuse detection that read `_rotated_refresh_store`,
+  `_ended_grant_store` and call `_end_grant` below FastMCP's fixed 60-second
+  `_REFRESH_REUSE_GRACE_SECONDS`. Proposal: parameters for the code lifetime
+  and the reuse grace period, an idempotent repeat within the grace period,
+  revocation on by default, and `resource` and PKCE verifier checks at the
+  token endpoint. Not proposed yet as of 2026-12-14.
+- **Revocation by public clients in the MCP SDK.** `RevocationRequest`
+  (`mcp/server/auth/handlers/revoke.py`) declares `client_secret: str | None`
+  without a default, so a public client that sends only its `client_id` fails
+  validation; `_PublicClientRevocation` adds an empty one. The SDK also
+  advertises `client_secret_post`/`client_secret_basic` for revocation, which
+  `_PublicRevocation` rewrites to `none`. Not reported upstream yet as of
+  2026-12-14.
 - **One server lifespan shared by several HTTP apps.** `serve_http`
   (`serve.py`) holds the private, reference-counted `server._lifespan_manager()`
   open around the per-hostname apps, which `build_host_router` builds with

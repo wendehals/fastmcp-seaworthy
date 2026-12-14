@@ -6,11 +6,14 @@
   restarts and rotations of the upstream client secret.
 - :mod:`fastmcp_seaworthy.clients` -- limit which OAuth clients an OAuth
   proxy accepts, and whether and how much they may register.
+- :mod:`fastmcp_seaworthy.hardening` -- short token lifetimes, a refresh
+  ledger, revocation and request limits for an OAuth proxy.
 - :mod:`fastmcp_seaworthy.host_router` -- the ``Host``-based ASGI dispatch
   underneath :mod:`~fastmcp_seaworthy.serve`.
 """
 
 from .clients import ClientAllowlist, DynamicClientRegistration
+from .hardening import OAuthHardening
 from .host_router import HostRouter, check_distinct_hosts, host_of, split_base_urls
 from .serve import AuthFactory, build_host_router, serve_http
 from .storage import (
@@ -31,6 +34,7 @@ __all__ = [
     "ClientStorage",
     "DynamicClientRegistration",
     "HostRouter",
+    "OAuthHardening",
     "OAuthStateSettings",
     "StoreBackend",
     "build_client_storage",

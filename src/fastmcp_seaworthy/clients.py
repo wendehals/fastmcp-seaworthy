@@ -37,13 +37,10 @@ it may use, in ``ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS``.
 
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import logging
-import math
 import os
 import re
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -55,13 +52,14 @@ from fastmcp.server.auth.redirect_validation import validate_redirect_uri
 from mcp.server.auth.provider import RegistrationError
 from mcp.shared.auth import InvalidRedirectUriError
 from pydantic import AnyUrl, Field
-from starlette.responses import JSONResponse
 from starlette.routing import Route
+
+from ._limits import FixedWindowCounter, StatusRecorder, digest, source_of, too_many
 
 if TYPE_CHECKING:
     from key_value.aio.protocols import AsyncKeyValue
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
-    from starlette.types import ASGIApp, Message, Receive, Scope, Send
+    from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
@@ -80,11 +78,6 @@ _DAY = 24 * 60 * 60
 _HOSTNAME = re.compile(r"[a-z0-9.-]{1,253}")
 
 
-def _now() -> float:
-    """The clock the registration quota counts in; patched by the tests."""
-    return time.time()
-
-
 def _redact(client_id: str) -> str:
     """Name a refused ``client_id`` in the log without writing it out in full.
 
@@ -94,8 +87,7 @@ def _redact(client_id: str) -> str:
     already has; for an ``https://`` URL the host says which publisher it
     claims to be.
     """
-    digest = hashlib.sha256(client_id.encode("utf-8", "surrogatepass")).hexdigest()
-    redacted = f"sha256:{digest[:16]}"
+    redacted = f"sha256:{digest(client_id, 16)}"
     if client_id[:8].lower() == "https://":
         host = urlsplit(client_id).hostname
         if host and _HOSTNAME.fullmatch(host):
@@ -349,52 +341,6 @@ def _quota_source(address: str) -> str:
     return str(ip)
 
 
-class _RegistrationQuota:
-    """Fixed-window counters of successful registrations, kept in the store."""
-
-    def __init__(self, store: AsyncKeyValue, policy: DynamicClientRegistration):
-        self._store = store
-        self._policy = policy
-
-    def _keys(self, source: str) -> tuple[int, list[tuple[str, int]]]:
-        window = self._policy.quota_window_seconds
-        index = math.floor(_now() / window)
-        # The address is hashed so the store holds no client addresses.
-        source_hash = hashlib.sha256(_quota_source(source).encode()).hexdigest()[:32]
-        keys = []
-        if self._policy.max_registrations_per_ip:
-            keys.append(
-                (f"ip:{source_hash}:{index}", self._policy.max_registrations_per_ip)
-            )
-        if self._policy.max_registrations:
-            keys.append((f"total:{index}", self._policy.max_registrations))
-        return index, keys
-
-    async def _count(self, key: str) -> int:
-        entry = await self._store.get(key=key, collection=_QUOTA_COLLECTION)
-        count = entry.get("count") if entry else None
-        return count if isinstance(count, int) else 0
-
-    async def retry_after(self, source: str) -> int | None:
-        """Seconds until the window ends when a quota is used up, else ``None``."""
-        index, keys = self._keys(source)
-        for key, limit in keys:
-            if await self._count(key) >= limit:
-                window = self._policy.quota_window_seconds
-                return max(1, math.ceil((index + 1) * window - _now()))
-        return None
-
-    async def record(self, source: str) -> None:
-        _, keys = self._keys(source)
-        for key, _limit in keys:
-            await self._store.put(
-                key=key,
-                value={"count": await self._count(key) + 1},
-                collection=_QUOTA_COLLECTION,
-                ttl=self._policy.quota_window_seconds,
-            )
-
-
 class _RegistrationQuotaApp:
     """Wrap the ``/register`` route's ASGI app with the registration quota.
 
@@ -402,47 +348,40 @@ class _RegistrationQuotaApp:
     endpoint for a request handler, not an ASGI app.
     """
 
-    def __init__(self, app: ASGIApp, quota: _RegistrationQuota):
+    def __init__(
+        self, app: ASGIApp, store: AsyncKeyValue, policy: DynamicClientRegistration
+    ):
         self._app = app
-        self._quota = quota
+        self._counter = FixedWindowCounter(
+            store, _QUOTA_COLLECTION, policy.quota_window_seconds
+        )
+        self._per_ip = policy.max_registrations_per_ip
+        self._total = policy.max_registrations
+
+    def _keys(self, source: str) -> list[tuple[str, int]]:
+        # The address is hashed so the store holds no client addresses.
+        return [
+            (f"ip:{digest(_quota_source(source))}", self._per_ip),
+            ("total", self._total),
+        ]
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope.get("method") != "POST":
             await self._app(scope, receive, send)
             return
-        client = scope.get("client")
-        source = str(client[0]) if client else "unknown"
-        retry_after = await self._quota.retry_after(source)
+        keys = self._keys(source_of(scope))
+        retry_after = await self._counter.retry_after(keys)
         if retry_after is not None:
             logger.warning(
                 "Refused dynamic client registration: registration quota used up "
                 "(DCR_MAX_REGISTRATIONS_PER_IP / DCR_MAX_REGISTRATIONS)"
             )
-            response = JSONResponse(
-                {
-                    "error": "temporarily_unavailable",
-                    "error_description": (
-                        "Too many client registrations; retry after "
-                        f"{retry_after} seconds"
-                    ),
-                },
-                status_code=429,
-                headers={"Retry-After": str(retry_after)},
-            )
-            await response(scope, receive, send)
+            await too_many(retry_after, "client registrations")(scope, receive, send)
             return
-
-        status = 0
-
-        async def send_and_note_status(message: Message) -> None:
-            nonlocal status
-            if message["type"] == "http.response.start":
-                status = message["status"]
-            await send(message)
-
-        await self._app(scope, receive, send_and_note_status)
-        if status == 201:
-            await self._quota.record(source)
+        recorder = StatusRecorder(send)
+        await self._app(scope, receive, recorder)
+        if recorder.status == 201:
+            await self._counter.record([key for key, limit in keys if limit])
 
 
 def _is_dcr_client(client: Any, upstream_client_id: str) -> bool:
@@ -801,14 +740,14 @@ class ClientAllowlist:
         """Add the registration quota and the expiry of unused registrations."""
         policy = self.registration
         if policy.has_quota:
-            quota = _RegistrationQuota(provider._client_storage, policy)
+            store = provider._client_storage
             build_routes = provider.get_routes
 
             def get_routes(mcp_path: str | None = None) -> list[Route]:
                 routes = build_routes(mcp_path)
                 for route in routes:
                     if isinstance(route, Route) and route.path == "/register":
-                        route.app = _RegistrationQuotaApp(route.app, quota)
+                        route.app = _RegistrationQuotaApp(route.app, store, policy)
                 return routes
 
             vars(provider).update(get_routes=get_routes)
