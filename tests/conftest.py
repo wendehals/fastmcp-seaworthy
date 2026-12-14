@@ -104,12 +104,7 @@ def _postgres_unavailable(url: str) -> str | None:
 
     try:
         asyncio.run(probe())
-    except (
-        OSError,
-        asyncio.TimeoutError,
-        asyncpg.PostgresError,
-        asyncpg.InterfaceError,
-    ) as e:
+    except (TimeoutError, OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as e:
         return f"no PostgreSQL server reachable ({type(e).__name__})"
     return None
 

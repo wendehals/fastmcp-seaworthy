@@ -21,7 +21,7 @@ and testing them locally before pushing to GitHub.
 
 ### Prerequisites
 
-- [Python 3.10](https://www.python.org/downloads) or later
+- [Python 3.11](https://www.python.org/downloads) or later
 - [uv](https://docs.astral.sh/uv/) — fast Python package manager
 
 ### Clone and install

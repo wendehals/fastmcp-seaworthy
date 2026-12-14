@@ -74,7 +74,7 @@ uv add 'fastmcp-seaworthy[dynamodb]'
 uv add 'fastmcp-seaworthy[postgres]'
 ```
 
-Requires Python 3.10+ and FastMCP 4.
+Requires Python 3.11+ and FastMCP 4.2.8+.
 
 ## Usage
 
@@ -316,7 +316,7 @@ filling the store every replica shares:
   a token disappears after `DCR_UNUSED_REGISTRATION_TTL_SECONDS` (default
   2592000, 30 days). The first token, from a sign-in or an identity
   assertion, makes it permanent. When the provider sets FastMCP's own
-  `client_registration_ttl_seconds` (FastMCP 4.2.7 and later), which expires
+  `client_registration_ttl_seconds`, which expires
   registrations that go that long without a token, that lifetime applies
   instead.
 

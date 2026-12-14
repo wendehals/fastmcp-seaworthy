@@ -66,8 +66,8 @@ behavior.
   `client_registration_options.enabled`, wraps the `/register` route returned
   by `get_routes` with a per-source and total quota counted in
   `_client_storage`, and re-puts registrations in `_client_store` with a TTL
-  that the first token exchange removes. FastMCP 4.2.7 added
-  `client_registration_ttl_seconds`, which expires registrations that go that
+  that the first token exchange removes. FastMCP has
+  `client_registration_ttl_seconds` (since 4.2.7), which expires registrations that go that
   long without a token and takes precedence when set. Proposal: an
   `enable_dcr` parameter plus registration rate limits on `OAuthProxy`. Not
   proposed yet as of 2026-12-14.

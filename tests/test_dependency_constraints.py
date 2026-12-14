@@ -24,18 +24,16 @@ def _constraint(distribution: str) -> Requirement:
 class TestPublishedDependencyConstraints:
     """Versions this code cannot run on must be unresolvable for consumers."""
 
-    def test_fastmcp_before_4_0_8_is_excluded(self):
-        """4.0.8 is the first release with all the OAuthProxy security fixes.
-
-        4.0.4 rejects ID-JAG tokens unless identity assertion is configured,
-        4.0.6 keeps Google access tokens out of request URLs, and 4.0.8 revokes
-        the upstream refresh token instead of sending the proxy's own token
-        upstream.
+    def test_fastmcp_before_4_2_8_is_excluded(self):
+        """The refresh ledger builds on FastMCP 4.2.7's refresh token rotation,
+        reuse detection and atomic claim, and 4.2.8 is the first release on top
+        of 4.2.7's fix of refresh-revocation races.
         """
         specifier = _constraint("fastmcp").specifier
-        assert not specifier.contains("4.0.7")
+        assert not specifier.contains("4.2.7")
+        assert not specifier.contains("4.1.8")
         assert not specifier.contains("3.4.7")
-        assert specifier.contains("4.0.8")
+        assert specifier.contains("4.2.8")
 
     def test_fastmcp_5_is_excluded(self):
         """serve_http() depends on fastmcp's private ``_lifespan_manager``.
@@ -49,4 +47,4 @@ class TestPublishedDependencyConstraints:
         """
         specifier = _constraint("fastmcp").specifier
         assert not specifier.contains("5.0.0")
-        assert specifier.contains("4.1.0")
+        assert specifier.contains("4.2.9")

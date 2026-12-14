@@ -221,8 +221,8 @@ class DynamicClientRegistration:
             store before its client got a first token. A client that completes
             a sign-in keeps its registration; one that never does disappears
             after this time. Only applies when the provider has no
-            ``client_registration_ttl_seconds`` of its own (FastMCP 4.2.7 and
-            later), which then decides the lifetime instead.
+            ``client_registration_ttl_seconds`` of its own, which then
+            decides the lifetime instead.
 
     The counters live in the provider's ``client_storage``, so every replica
     sharing a store shares the quotas. They are read and written without a
@@ -814,7 +814,7 @@ class ClientAllowlist:
             vars(provider).update(get_routes=get_routes)
 
         ttl = policy.unused_registration_ttl_seconds
-        if not ttl or getattr(provider, "_client_registration_ttl_seconds", None):
+        if not ttl or provider._client_registration_ttl_seconds:
             # FastMCP's own lifetime, where set, is renewed on every token and
             # would be undone by keeping a used registration forever.
             return

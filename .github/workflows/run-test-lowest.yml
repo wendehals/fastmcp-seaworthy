@@ -36,7 +36,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         # The requires-python floor, so it is the lowest interpreter too
-        python-version: ["3.10"]
+        python-version: ["3.11"]
       fail-fast: false
     timeout-minutes: 10
 

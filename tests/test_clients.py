@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
@@ -909,11 +908,6 @@ class TestUnusedRegistrationExpiry:
         assert "Could not keep the registration" in caplog.text
 
     async def test_fastmcps_own_registration_lifetime_takes_precedence(self):
-        if (
-            "client_registration_ttl_seconds"
-            not in inspect.signature(OAuthProxy).parameters
-        ):
-            pytest.skip("FastMCP before 4.2.7 has no registration lifetime")
         store = MemoryStore()
         provider = ClientAllowlist(
             registration=policy(unused_registration_ttl_seconds=86400)
