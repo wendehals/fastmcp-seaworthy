@@ -71,6 +71,14 @@ behavior.
   long without a token and takes precedence when set. Proposal: an
   `enable_dcr` parameter plus registration rate limits on `OAuthProxy`. Not
   proposed yet as of 2026-12-14.
+- **Culling the default file store races with deletes on Windows.**
+  `OAuthProxy._maybe_cull_expired_state` (FastMCP 4.1.x and later,
+  PrefectHQ/fastmcp#6242) starts `FileTreeStore.cull()` as a background task
+  on the first OAuth write; on Windows its file reads can hold a file open
+  while `exchange_authorization_code` deletes the code, which fails with
+  `PermissionError` (WinError 32). `start_provider` in
+  `tests/test_store_restart.py` keeps the cull from running so the tests stay
+  deterministic. Not reported upstream yet as of 2026-12-14.
 - **One server lifespan shared by several HTTP apps.** `serve_http`
   (`serve.py`) holds the private, reference-counted `server._lifespan_manager()`
   open around the per-hostname apps, which `build_host_router` builds with
