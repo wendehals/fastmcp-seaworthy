@@ -78,6 +78,31 @@ INVALID: dict[str, dict[str, str]] = {
     "OAUTH_MAX_PENDING_AUTHORIZATIONS": {"OAUTH_MAX_PENDING_AUTHORIZATIONS": "ten"},
     "OAUTH_MAX_TOKEN_REQUESTS_PER_IP": {"OAUTH_MAX_TOKEN_REQUESTS_PER_IP": "-5"},
     "OAUTH_RATE_LIMIT_WINDOW_SECONDS": {"OAUTH_RATE_LIMIT_WINDOW_SECONDS": "0"},
+    "UPSTREAM_PROVIDER": {"UPSTREAM_PROVIDER": "okta"},
+    "UPSTREAM_ISSUER_URL": {
+        "UPSTREAM_PROVIDER": "keycloak",
+        "UPSTREAM_ISSUER_URL": "http://keycloak.example.com/realms/acme",
+    },
+    "UPSTREAM_CLIENT_ID": {
+        "UPSTREAM_PROVIDER": "keycloak",
+        "UPSTREAM_ISSUER_URL": "https://keycloak.example.com/realms/acme",
+    },
+    "UPSTREAM_CLIENT_SECRET": {"UPSTREAM_CLIENT_SECRET": "a-secret-but-no-provider"},
+    "UPSTREAM_REQUIRED_SCOPES": {
+        "UPSTREAM_PROVIDER": "entra",
+        "UPSTREAM_ISSUER_URL": "https://login.microsoftonline.com/tid/v2.0",
+        "UPSTREAM_CLIENT_ID": "entra-client-id",
+        "UPSTREAM_REQUIRED_SCOPES": "openid offline_access",
+    },
+    "UPSTREAM_AUDIENCE": {
+        "UPSTREAM_PROVIDER": "cognito",
+        "UPSTREAM_ISSUER_URL": (
+            "https://cognito-idp.eu-central-1.amazonaws.com/eu-central-1_XXXXXXXXX"
+        ),
+        "UPSTREAM_CLIENT_ID": "cognito-client-id",
+        "UPSTREAM_CLIENT_SECRET": "cognito-client-secret",
+        "UPSTREAM_AUDIENCE": "cognito-client-id",
+    },
 }
 """An environment each reader refuses, keyed by the variable at fault."""
 

@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, patch
 import fastmcp
 import pytest
 from fastmcp.server.auth.auth import AccessToken
+from fastmcp.server.auth.oauth_proxy import OAuthProxy
 from fastmcp.server.auth.oauth_proxy.models import ClientCode
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
 from mcp.server.auth.provider import AuthorizationCode
@@ -125,8 +126,16 @@ def client(client_id: str) -> OAuthClientInformationFull:
     )
 
 
-async def sign_in(provider: OIDCProxy, client_info: OAuthClientInformationFull) -> str:
-    """Complete a sign-in for ``client_info`` and return the server-issued access token."""
+async def sign_in(
+    provider: OAuthProxy,
+    client_info: OAuthClientInformationFull,
+    upstream_access_token: str = UPSTREAM_ACCESS_TOKEN,
+) -> str:
+    """Complete a sign-in for ``client_info`` and return the server-issued access token.
+
+    ``upstream_access_token`` is the token the upstream IdP's callback hands
+    over, which the server checks on every request from then on.
+    """
     assert client_info.client_id is not None
     code = f"code-for-{client_info.client_id}"
     now = time.time()
@@ -140,7 +149,7 @@ async def sign_in(provider: OIDCProxy, client_info: OAuthClientInformationFull) 
             code_challenge_method="S256",
             scopes=["openid"],
             idp_tokens={
-                "access_token": UPSTREAM_ACCESS_TOKEN,
+                "access_token": upstream_access_token,
                 "refresh_token": "upstream-refresh-token",
                 "token_type": "Bearer",
                 "expires_in": 3600,

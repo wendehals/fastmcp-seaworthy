@@ -93,7 +93,7 @@ class Deployment:
         provider = self.providers[base_url]
         info = client(f"client-of-{base_url}")
         await provider.register_client(info)
-        return await sign_in(provider, info)  # ty: ignore[invalid-argument-type]
+        return await sign_in(provider, info)
 
     def client(self, base_url: str, token: str | None, mode: str = "auto") -> Client:
         def http_client(

@@ -3,7 +3,8 @@
 Production building blocks for [FastMCP](https://gofastmcp.com) servers: serve
 one server under several public hostnames, each a full OAuth identity, keep
 the OAuth proxy's state across restarts and rotations of the upstream client
-secret, and limit which MCP clients may connect.
+secret, limit which MCP clients may connect, and sign users in at Cognito,
+Keycloak or Entra ID from a handful of environment variables.
 
 A FastMCP server that runs fine on a laptop can still fail in production: it
 answers OAuth discovery under one hostname only, and with an `OAuthProxy`-based
@@ -23,6 +24,7 @@ server that uses it.
   - [Surviving restarts](#surviving-restarts)
   - [Limiting which clients connect](#limiting-which-clients-connect)
   - [Hardening the token state](#hardening-the-token-state)
+  - [Choosing the upstream IdP](#choosing-the-upstream-idp)
   - [All together](#all-together)
 - [Configuration](#configuration)
   - [Environment variables](#environment-variables)
@@ -37,6 +39,8 @@ server that uses it.
   - [`ClientAllowlist`](#clientallowlist)
   - [`DynamicClientRegistration`](#dynamicclientregistration)
   - [`OAuthHardening`](#oauthhardening)
+  - [`UpstreamSettings`](#upstreamsettings)
+  - [`VerificationUnavailableMiddleware`](#verificationunavailablemiddleware)
   - [`fastmcp_seaworthy.settings`](#fastmcp_seaworthysettings)
   - [`HostRouter`](#hostrouter)
   - [Helpers](#helpers)
@@ -460,6 +464,64 @@ apps, share their addresses across all their users, so raise
 `0` turns any of the three limits off, and `OAUTH_REFRESH_GRACE_SECONDS=0`
 ends the grant on any reuse of a rotated token.
 
+### Choosing the upstream IdP
+
+`UpstreamSettings` builds the `OAuthProxy` for Amazon Cognito, Keycloak or
+Microsoft Entra ID from the `UPSTREAM_*` variables, so every server configures
+its identity provider the same way:
+
+```python
+from fastmcp_seaworthy import UpstreamSettings
+
+upstream = UpstreamSettings.from_env()  # e.g. UPSTREAM_PROVIDER=keycloak
+
+provider = upstream.build(base_url, **settings.provider_kwargs(storage))
+```
+
+| `UPSTREAM_PROVIDER` | Builds | `UPSTREAM_ISSUER_URL` | Audience check |
+| --- | --- | --- | --- |
+| `cognito` | `AWSCognitoProvider` | `https://cognito-idp.<region>.amazonaws.com/<user-pool-id>` | the `client_id` claim against `UPSTREAM_CLIENT_ID`; Cognito access tokens have no `aud` |
+| `keycloak` | `OIDCProxy` | `https://<host>/realms/<realm>` | `aud` against `UPSTREAM_AUDIENCE`, when set |
+| `entra` | `AzureProvider` | `https://login.microsoftonline.com/<tenant>/v2.0` | `aud` against the client ID and the identifier URI (`UPSTREAM_AUDIENCE`, default `api://<client-id>`) |
+
+Each preset keeps its FastMCP provider's checks: signature, expiry, issuer,
+audience and the scopes in `UPSTREAM_REQUIRED_SCOPES`, and when a token names
+a key ID the cached key set lacks, a new fetch of the key set (at most every
+30 seconds). On top:
+
+- **Discovery.** Endpoints, issuer and key set location come from
+  `<issuer>/.well-known/openid-configuration`, read at startup; an IdP that
+  does not answer stops the server. For Entra ID this replaces
+  `AzureProvider`'s derived values, so a tenant given by domain name works
+  too. Multi-tenant authorities (`common`, `organizations`, `consumers`) are
+  refused: their tokens carry each user's own tenant as issuer, which leaves
+  nothing to check them against.
+- **503 while the key set is unreachable.** FastMCP treats a failed fetch of
+  the key set as an invalid token, and the `401` makes MCP clients discard
+  their sign-in: a short IdP outage would sign every user out. The presets
+  answer `503 Service Unavailable` with `Retry-After: 30` and an RFC 6749
+  `temporarily_unavailable` error instead, until a fetch succeeds. Keys
+  already cached keep working during the outage, for up to an hour after the
+  last successful fetch of the key set; FastMCP keeps them no longer and does
+  not refresh them in the background. Only an outage that retrying can fix
+  counts: a transport error, a `5xx` or a `429`. Any other answer from the key
+  set endpoint, such as `404`, stays a `401` and is logged as an error.
+
+The clock skew allowed between server and IdP is FastMCP's and not
+configurable: a token is accepted from 30 seconds before its `nbf`, and not
+after its `exp`. With NTP on both sides that is rarely noticeable; a server
+whose clock runs ahead of the IdP's rejects tokens just before they expire, and
+the client refreshes them.
+
+Entra ID issues v1 access tokens, whose issuer is
+`https://sts.windows.net/<tenant>/`, unless the app registration's manifest
+sets `accessTokenAcceptedVersion` to `2`; the preset checks the v2.0 issuer
+from discovery, so set it.
+
+A server with a provider of its own that raises FastMCP's
+`TokenVerificationError` gets the same `503` by putting
+`VerificationUnavailableMiddleware` in front of its `get_middleware()`.
+
 ### All together
 
 Build the store, the allowlist and the hardening once and use them for every
@@ -516,8 +578,9 @@ asyncio.run(main())
 
 Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`,
 `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` and the `DCR_*` variables, which
-`ClientAllowlist.from_env()` reads, and the `OAUTH_*` variables, which
-`OAuthHardening.from_env()` reads. Empty values count as unset. A value
+`ClientAllowlist.from_env()` reads, the `OAUTH_*` variables, which
+`OAuthHardening.from_env()` reads, and the `UPSTREAM_*` variables, which
+`UpstreamSettings.from_env()` reads. Empty values count as unset. A value
 the reader refuses stops the server at startup, with an error that names the
 variable.
 
@@ -551,6 +614,12 @@ a downstream package can extend with settings of its own (see
 | `OAUTH_MAX_PENDING_AUTHORIZATIONS` | `10` | `0` or more; `0` means no limit | Authorizations one client may start from one source address (an IPv4 address or an IPv6 /64) within 15 minutes. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
 | `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | `60` | `0` or more; `0` means no limit | Requests one source address (an IPv4 address or an IPv6 /64) may send to `/token` per rate-limit window. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
 | `OAUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | `1` or more | Length of the fixed window `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` counts in, in seconds. |
+| `UPSTREAM_PROVIDER` | unset | `cognito`, `keycloak`, `entra` | Preset for the identity provider users sign in at, for `UpstreamSettings.build`. Unset, the server builds its auth provider itself, and the other `UPSTREAM_*` variables must be unset too. |
+| `UPSTREAM_ISSUER_URL` | unset | an `https://` issuer URL | The identity provider's issuer; its discovery document is read from `<issuer>/.well-known/openid-configuration` at startup. Cognito: `https://cognito-idp.<region>.amazonaws.com/<user-pool-id>`. Keycloak: `https://<host>/realms/<realm>` (`http://` only for localhost). Entra ID: `https://login.microsoftonline.com/<tenant>/v2.0`, one tenant, by ID or domain. Required with `UPSTREAM_PROVIDER`. |
+| `UPSTREAM_CLIENT_ID` | unset | a client ID | The server's client ID at the identity provider. Required with `UPSTREAM_PROVIDER`. |
+| `UPSTREAM_CLIENT_SECRET` | unset | a client secret | The server's client secret at the identity provider. Required for Cognito; for Keycloak and Entra ID only for a confidential client. |
+| `UPSTREAM_REQUIRED_SCOPES` | `openid` (Cognito, Keycloak) | scopes, separated by spaces or commas | Scopes every upstream access token must carry. Entra ID has no default and needs at least one scope of the app's own API, named without its identifier URI, such as `read`. |
+| `UPSTREAM_AUDIENCE` | unset | an audience | Keycloak: the `aud` every access token must carry (add an audience mapper); unset, `aud` is not checked. Entra ID: the app's identifier URI, default `api://<client-id>`; set the app's `accessTokenAcceptedVersion` to 2. Cognito: must be unset, its access tokens have no `aud` and their `client_id` claim is checked against `UPSTREAM_CLIENT_ID`. |
 
 <!-- settings-table:end -->
 
@@ -767,6 +836,29 @@ variable, for a value out of its range.
 | `from_env(environ=None)` | Class method; reads the `OAUTH_*` variables from `environ`, default `os.environ` |
 | `describe()` | Returns one line naming the settings, for the startup log |
 | `apply(provider)` | Returns `provider` with the settings enforced. Call it before the provider's routes are built. Raises `TypeError` for a provider that is not an `OAuthProxy` and `ValueError` when it is already applied |
+
+### `UpstreamSettings`
+
+`UpstreamSettings(provider=None, issuer_url=None, client_id=None, client_secret=None, required_scopes=(), audience=None)`
+— the upstream identity provider and the app registered at it; see
+[Choosing the upstream IdP](#choosing-the-upstream-idp). Frozen dataclass;
+construction raises `ValueError`, naming the environment variable, for an
+unknown provider, a setting without a provider, or one the provider cannot
+use. `client_secret` is left out of `repr()` and every error message.
+
+| Member | Description |
+| --- | --- |
+| `from_env(environ=None)` | Class method; reads the `UPSTREAM_*` variables from `environ`, default `os.environ` |
+| `build(base_url, *, http_client=None, **provider_kwargs)` | Returns the preset's provider (`CognitoPreset`, `KeycloakPreset` or `EntraPreset` in `fastmcp_seaworthy.upstream`, subclasses of `AWSCognitoProvider`, `OIDCProxy` and `AzureProvider`), after reading the discovery document. `provider_kwargs` go to the provider, such as `OAuthStateSettings.provider_kwargs(...)` or `redirect_path`; `http_client` is the client the key set is fetched with, for tests. Raises `ValueError` when `provider` is unset or when neither `client_secret` nor a `jwt_signing_key` is given, and FastMCP's error when the discovery document cannot be read |
+
+### `VerificationUnavailableMiddleware`
+
+`VerificationUnavailableMiddleware(app, retry_after_seconds=30)` — ASGI
+middleware that answers a request whose token could not be checked, signalled
+by FastMCP's `TokenVerificationError`, with `503`, `Retry-After` and an RFC
+6749 `temporarily_unavailable` error, instead of the `500` it ends in
+otherwise. An error raised after the response has started passes through. The
+presets add it in front of their authentication middleware.
 
 ### `fastmcp_seaworthy.settings`
 
