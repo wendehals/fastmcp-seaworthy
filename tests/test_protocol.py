@@ -10,6 +10,7 @@ modern request must fail here.
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -56,6 +57,10 @@ class Deployment:
         def echo(text: str) -> str:
             return text
 
+        # One store for every hostname, as serve_http opens it: a token issued
+        # on one hostname is then found in the store on the other, and only the
+        # per-hostname binding of the token can refuse it there.
+        self.store = MemoryStore()
         self.providers: dict[str, OAuthProxy] = {}
         self.router: HostRouter = build_host_router(
             self.server, [PRIMARY, ALIAS], self._auth_for
@@ -77,7 +82,7 @@ class Deployment:
                 }
             ),
             base_url=base_url,
-            client_storage=MemoryStore(),
+            client_storage=self.store,
             jwt_signing_key=SIGNING_KEY,
         )
         OAuthHardening().apply(ClientAllowlist().apply(provider))
@@ -183,6 +188,25 @@ async def discover(
         )
 
 
+def result_of(response: httpx2.Response) -> dict[str, Any]:
+    """The JSON-RPC result of a response, as JSON or as an SSE ``data:`` line.
+
+    Fails on a JSON-RPC error, which arrives with status 200 too.
+    """
+    if response.headers["content-type"].startswith("text/event-stream"):
+        lines = [
+            line.removeprefix("data:").strip()
+            for line in response.text.splitlines()
+            if line.startswith("data:")
+        ]
+        assert len(lines) == 1, response.text
+        message = json.loads(lines[0])
+    else:
+        message = response.json()
+    assert "error" not in message, message
+    return message["result"]
+
+
 @pytest.mark.parametrize("base_url", [PRIMARY, ALIAS])
 async def test_discover_without_a_token_gets_the_challenge_of_its_hostname(
     base_url: str,
@@ -203,5 +227,5 @@ async def test_a_token_of_one_hostname_is_refused_on_the_other():
         accepted = await discover(deployment, PRIMARY, token)
         refused = await discover(deployment, ALIAS, token)
     assert accepted.status_code == 200, accepted.text
-    assert MODERN in accepted.text
+    assert MODERN in result_of(accepted)["supportedVersions"]
     assert refused.status_code == 401

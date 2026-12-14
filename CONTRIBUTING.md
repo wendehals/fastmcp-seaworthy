@@ -105,9 +105,9 @@ to `htmlcov/`.
 
 Besides the locked test run, CI runs the suite against the lowest versions the
 declared dependency floors admit (`run-test-lowest.yml`) and against the newest
-releases the constraints allow (`run-test-latest.yml`, also every night, so a
-FastMCP or MCP SDK release that breaks this package fails on the day it
-ships), and installs the built wheel without the lock every night to catch
+releases the constraints allow, on the lowest and the newest supported Python
+(`run-test-latest.yml`, on `main` and every night, so a FastMCP or MCP SDK
+release that breaks this package fails on the day it ships), and installs the built wheel without the lock every night to catch
 upstream releases that break the install (`run-smoke.yml`).
 
 ## Contributing Changes

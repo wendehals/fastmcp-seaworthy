@@ -23,7 +23,11 @@ on:
       - "pyproject.toml"
       - ".github/workflows/**"
 
-  pull_request:
+  # No pull_request trigger: an upstream release that breaks the suite would
+  # turn every open PR red, whatever it changes (test_the_sdk_knows_the_revision
+  # fails on purpose when the SDK ships a newer revision). Upstream drift is
+  # caught by the nightly run and on main; run it by hand on a branch with
+  # workflow_dispatch.
 
   # Upstream releases break the newest versions without any commit here, so a
   # push trigger alone would only notice at the next unrelated change.
@@ -42,8 +46,10 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
-        # The newest interpreter, which the newest releases target first
-        python-version: ["3.14"]
+        # The requires-python floor and the newest interpreter, which the
+        # newest releases target first: a release that breaks only on an older
+        # interpreter reaches consumers there on their next unlocked install.
+        python-version: ["3.11", "3.14"]
       fail-fast: false
     timeout-minutes: 10
 
