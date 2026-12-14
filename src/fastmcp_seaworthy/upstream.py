@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import urlsplit
 
+import httpx2
 from fastmcp.server.auth import TokenVerificationError
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
 from fastmcp.server.auth.providers.aws import (
@@ -57,7 +58,6 @@ from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
 
 if TYPE_CHECKING:
-    import httpx2
     from fastmcp.server.auth.oauth_proxy import OAuthProxy
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -128,7 +128,9 @@ class VerificationUnavailableMiddleware:
         except TokenVerificationError as error:
             if started:
                 raise
-            logger.warning("Token verification unavailable: %s", error)
+            # The verifier logs the outage once when it starts; one line per
+            # request would flood the log for as long as it lasts.
+            logger.debug("Token verification unavailable: %s", error)
             response = JSONResponse(
                 {
                     "error": "temporarily_unavailable",
@@ -143,6 +145,16 @@ class VerificationUnavailableMiddleware:
             await response(scope, receive, send)
 
 
+def _is_outage(error: Exception) -> bool:
+    """Whether a failed fetch of the key set is one that retrying can fix."""
+    if isinstance(error, httpx2.TransportError):
+        return True
+    if isinstance(error, httpx2.HTTPStatusError):
+        status = error.response.status_code
+        return status >= 500 or status == 429
+    return False
+
+
 class _KeySetOutage(JWTVerifier):
     """Turn an unreachable key set into ``TokenVerificationError``.
 
@@ -151,6 +163,11 @@ class _KeySetOutage(JWTVerifier):
     token whose key is not cached the same way. Both become
     ``TokenVerificationError`` here, until a fetch succeeds again. A key that
     the fetched key set does not contain stays an invalid token.
+
+    Only a failure that passes counts as unreachable: a transport error, a
+    ``5xx`` or a ``429``. Any other answer (``401``, ``403``, ``404``, a body
+    that is not a key set) will not go away by retrying, so it stays an invalid
+    token, as in FastMCP, and is logged as an error.
     """
 
     _key_set_unreachable: bool = False
@@ -159,10 +176,34 @@ class _KeySetOutage(JWTVerifier):
         try:
             key_set = await super()._fetch_jwks()
         except Exception as error:
+            if not _is_outage(error):
+                self._key_set_unreachable = False
+                logger.error(
+                    "The identity provider's key set at %s cannot be used (%s); "
+                    "every token whose key is not cached is refused until it is "
+                    "fixed",
+                    self.jwks_uri,
+                    error,
+                )
+                raise
+            if not self._key_set_unreachable:
+                logger.warning(
+                    "The identity provider's key set at %s is unreachable (%s); "
+                    "answering 503 until a fetch succeeds",
+                    self.jwks_uri,
+                    error,
+                )
+            else:
+                logger.debug("Key set still unreachable: %s", error)
             self._key_set_unreachable = True
             raise TokenVerificationError(
                 f"The identity provider's key set could not be fetched: {error}"
             ) from error
+        if self._key_set_unreachable:
+            logger.info(
+                "The identity provider's key set at %s is reachable again",
+                self.jwks_uri,
+            )
         self._key_set_unreachable = False
         return key_set
 
@@ -297,9 +338,13 @@ class EntraPreset(AzureProvider):
         http_client: httpx2.AsyncClient | None = None,
         **kwargs: Any,
     ) -> None:
+        # The same refusals as UpstreamSettings, for a preset built directly:
+        # a multi-tenant authority's discovery document names the issuer with
+        # a literal {tenantid}, which would refuse every token without failing
+        # at startup.
+        _check_issuer("entra", issuer_url)
         match = _ENTRA_ISSUER.fullmatch(issuer_url)
-        if match is None:
-            raise ValueError(f"Not an Entra ID issuer: {issuer_url!r}")
+        assert match is not None
         discovery = OIDCConfiguration.get_oidc_configuration(
             AnyHttpUrl(issuer_url + _DISCOVERY_PATH),
             strict=None,
@@ -456,6 +501,13 @@ class UpstreamSettings:
                     "tokens carry no aud claim, so their client_id claim is "
                     "checked against UPSTREAM_CLIENT_ID instead"
                 )
+        prefixed = [scope for scope in self.required_scopes if "/" in scope]
+        if self.provider == "entra" and prefixed:
+            raise ValueError(
+                "UPSTREAM_REQUIRED_SCOPES for entra must name scopes without the "
+                f"identifier URI, such as read rather than api://my-app/read -- got "
+                f"{', '.join(prefixed)}; set the identifier URI in UPSTREAM_AUDIENCE"
+            )
         if self.provider == "entra" and not set(self.required_scopes) - _OIDC_SCOPES:
             raise ValueError(
                 "UPSTREAM_REQUIRED_SCOPES for entra must name at least one scope "
@@ -518,13 +570,22 @@ class UpstreamSettings:
                 or ``redirect_path``.
 
         Raises:
-            ValueError: When :attr:`provider` is unset.
+            ValueError: When :attr:`provider` is unset, or for a client without
+                :attr:`client_secret` and no ``jwt_signing_key`` among
+                ``provider_kwargs``.
             Exception: Whatever FastMCP raises when the discovery document
                 cannot be read, so a misconfigured IdP stops the server at
                 startup.
         """
         if self.provider is None or self.issuer_url is None or not self.client_id:
             raise ValueError("UPSTREAM_PROVIDER is not set")
+        if not self.client_secret and not provider_kwargs.get("jwt_signing_key"):
+            # FastMCP refuses this too, but naming neither variable.
+            raise ValueError(
+                f"UPSTREAM_PROVIDER={self.provider} without UPSTREAM_CLIENT_SECRET "
+                "requires JWT_SIGNING_KEY: the server signs its tokens with a key "
+                "derived from one of them"
+            )
         scopes = list(self.required_scopes) or None
         if self.provider == "cognito":
             match = _COGNITO_ISSUER.fullmatch(self.issuer_url)

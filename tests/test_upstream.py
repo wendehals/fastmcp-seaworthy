@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager
@@ -146,6 +147,10 @@ class KeySet:
 
     keys: dict[str, RSAKeyPair] = field(default_factory=dict)
     down: bool = False
+    status: int = 503
+    """What the key set endpoint answers while it is down."""
+    unreachable: bool = False
+    """Fail at the transport while down, rather than answer ``status``."""
     fetches: int = 0
 
     def add(self, kid: str) -> RSAKeyPair:
@@ -155,7 +160,9 @@ class KeySet:
     def serve(self, request: httpx2.Request) -> httpx2.Response:
         self.fetches += 1
         if self.down:
-            return httpx2.Response(503, text="Service Unavailable")
+            if self.unreachable:
+                raise httpx2.ConnectError("connection refused", request=request)
+            return httpx2.Response(self.status, text="not a key set")
         jwks = []
         for kid, pair in self.keys.items():
             jwk = RSAKey.import_key(pair.public_key).as_dict()
@@ -433,6 +440,88 @@ class TestUnreachableKeySet:
 
         assert await verifier.verify_token(mint(idp, pair, "key-1")) is not None
 
+    @by_name
+    async def test_cached_keys_last_an_hour_after_the_last_fetch(
+        self, idp: Idp, key_set: KeySet, discovery: list[str]
+    ):
+        pair = key_set.add("key-1")
+        verifier = verifier_of(build(idp, key_set))
+        assert await verifier.verify_token(mint(idp, pair, "key-1")) is not None
+
+        key_set.down = True
+        verifier._jwks_cache_time -= 3601  # FastMCP's cache TTL is one hour
+        thirty_seconds_later(verifier)
+
+        with pytest.raises(TokenVerificationError):
+            await verifier.verify_token(mint(idp, pair, "key-1"))
+
+    @pytest.mark.parametrize("status", [500, 502, 503, 504, 429])
+    async def test_a_transient_answer_is_an_outage(
+        self, status: int, key_set: KeySet, discovery: list[str]
+    ):
+        idp = IDPS[1]
+        pair = key_set.add("key-1")
+        verifier = verifier_of(build(idp, key_set))
+        key_set.down, key_set.status = True, status
+
+        with pytest.raises(TokenVerificationError):
+            await verifier.verify_token(mint(idp, pair, "key-1"))
+
+    async def test_a_transport_error_is_an_outage(
+        self, key_set: KeySet, discovery: list[str]
+    ):
+        idp = IDPS[1]
+        pair = key_set.add("key-1")
+        verifier = verifier_of(build(idp, key_set))
+        key_set.down, key_set.unreachable = True, True
+
+        with pytest.raises(TokenVerificationError):
+            await verifier.verify_token(mint(idp, pair, "key-1"))
+
+    @pytest.mark.parametrize("status", [200, 401, 403, 404])
+    async def test_a_lasting_failure_stays_an_invalid_token_and_is_logged(
+        self,
+        status: int,
+        key_set: KeySet,
+        discovery: list[str],
+        caplog: pytest.LogCaptureFixture,
+    ):
+        """``200`` answers with a body that is not JSON."""
+        idp = IDPS[1]
+        pair = key_set.add("key-1")
+        verifier = verifier_of(build(idp, key_set))
+        key_set.down, key_set.status = True, status
+
+        with caplog.at_level(logging.ERROR, logger="fastmcp_seaworthy.upstream"):
+            assert await verifier.verify_token(mint(idp, pair, "key-1")) is None
+            # And within FastMCP's wait before the next fetch, still invalid.
+            assert await verifier.verify_token(mint(idp, pair, "key-1")) is None
+        assert [record.levelno for record in caplog.records] == [logging.ERROR]
+        assert "cannot be used" in caplog.text
+
+    async def test_an_outage_is_logged_when_it_starts_and_ends(
+        self, key_set: KeySet, discovery: list[str], caplog: pytest.LogCaptureFixture
+    ):
+        idp = IDPS[1]
+        pair = key_set.add("key-1")
+        verifier = verifier_of(build(idp, key_set))
+        key_set.down = True
+
+        with caplog.at_level(logging.DEBUG, logger="fastmcp_seaworthy.upstream"):
+            for _ in range(3):
+                with pytest.raises(TokenVerificationError):
+                    await verifier.verify_token(mint(idp, pair, "key-1"))
+                thirty_seconds_later(verifier)
+            key_set.down = False
+            assert await verifier.verify_token(mint(idp, pair, "key-1")) is not None
+
+        levels = [
+            record.levelno
+            for record in caplog.records
+            if record.levelno > logging.DEBUG
+        ]
+        assert levels == [logging.WARNING, logging.INFO]
+
 
 @asynccontextmanager
 async def serving(provider: OAuthProxy) -> AsyncGenerator[httpx2.AsyncClient]:
@@ -670,10 +759,51 @@ class TestSettings:
             UpstreamSettings.from_env(environment)
 
     def test_the_entra_preset_refuses_an_issuer_of_another_idp(self):
-        with pytest.raises(ValueError, match="Not an Entra ID issuer"):
+        with pytest.raises(ValueError, match="UPSTREAM_ISSUER_URL for entra"):
             EntraPreset(
                 issuer_url=KEYCLOAK_ISSUER,
                 client_id="entra-client-id",
                 required_scopes=["read"],
                 base_url=BASE_URL,
             )
+
+    def test_the_entra_preset_refuses_a_multi_tenant_authority(self):
+        with pytest.raises(ValueError, match="one tenant"):
+            EntraPreset(
+                issuer_url="https://login.microsoftonline.com/common/v2.0",
+                client_id="entra-client-id",
+                client_secret="entra-client-secret",
+                required_scopes=["read"],
+                base_url=BASE_URL,
+            )
+
+    @pytest.mark.parametrize("scope", ["api://my-app/read", "my-app/read"])
+    def test_an_entra_scope_with_the_identifier_uri_is_refused(self, scope: str):
+        with pytest.raises(ValueError, match="UPSTREAM_AUDIENCE") as refused:
+            UpstreamSettings.from_env(
+                {**IDPS[2].environment, "UPSTREAM_REQUIRED_SCOPES": f"openid {scope}"}
+            )
+        assert "UPSTREAM_REQUIRED_SCOPES" in str(refused.value)
+
+    @pytest.mark.parametrize("idp", IDPS[1:], ids=lambda idp: idp.name)
+    def test_a_public_client_without_a_signing_key_names_both_variables(
+        self, idp: Idp, discovery: list[str]
+    ):
+        environment = dict(idp.environment)
+        del environment["UPSTREAM_CLIENT_SECRET"]
+        with pytest.raises(ValueError) as refused:
+            UpstreamSettings.from_env(environment).build(BASE_URL)
+        assert "UPSTREAM_CLIENT_SECRET" in str(refused.value)
+        assert "JWT_SIGNING_KEY" in str(refused.value)
+        assert discovery == [], "refused before the IdP is asked"
+
+    @pytest.mark.parametrize("idp", IDPS[1:], ids=lambda idp: idp.name)
+    def test_a_public_client_with_a_signing_key_is_built(
+        self, idp: Idp, key_set: KeySet, discovery: list[str]
+    ):
+        environment = dict(idp.environment)
+        del environment["UPSTREAM_CLIENT_SECRET"]
+        provider = UpstreamSettings.from_env(environment).build(
+            BASE_URL, jwt_signing_key=SIGNING_KEY, client_storage=MemoryStore()
+        )
+        assert type(provider) is idp.preset

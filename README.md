@@ -501,7 +501,11 @@ a key ID the cached key set lacks, a new fetch of the key set (at most every
   their sign-in: a short IdP outage would sign every user out. The presets
   answer `503 Service Unavailable` with `Retry-After: 30` and an RFC 6749
   `temporarily_unavailable` error instead, until a fetch succeeds. Keys
-  already cached keep working during the outage.
+  already cached keep working during the outage, for up to an hour after the
+  last successful fetch of the key set; FastMCP keeps them no longer and does
+  not refresh them in the background. Only an outage that retrying can fix
+  counts: a transport error, a `5xx` or a `429`. Any other answer from the key
+  set endpoint, such as `404`, stays a `401` and is logged as an error.
 
 The clock skew allowed between server and IdP is FastMCP's and not
 configurable: a token is accepted from 30 seconds before its `nbf`, and not
@@ -845,7 +849,7 @@ use. `client_secret` is left out of `repr()` and every error message.
 | Member | Description |
 | --- | --- |
 | `from_env(environ=None)` | Class method; reads the `UPSTREAM_*` variables from `environ`, default `os.environ` |
-| `build(base_url, *, http_client=None, **provider_kwargs)` | Returns the preset's provider (`CognitoPreset`, `KeycloakPreset` or `EntraPreset` in `fastmcp_seaworthy.upstream`, subclasses of `AWSCognitoProvider`, `OIDCProxy` and `AzureProvider`), after reading the discovery document. `provider_kwargs` go to the provider, such as `OAuthStateSettings.provider_kwargs(...)` or `redirect_path`; `http_client` is the client the key set is fetched with, for tests. Raises `ValueError` when `provider` is unset, and FastMCP's error when the discovery document cannot be read |
+| `build(base_url, *, http_client=None, **provider_kwargs)` | Returns the preset's provider (`CognitoPreset`, `KeycloakPreset` or `EntraPreset` in `fastmcp_seaworthy.upstream`, subclasses of `AWSCognitoProvider`, `OIDCProxy` and `AzureProvider`), after reading the discovery document. `provider_kwargs` go to the provider, such as `OAuthStateSettings.provider_kwargs(...)` or `redirect_path`; `http_client` is the client the key set is fetched with, for tests. Raises `ValueError` when `provider` is unset or when neither `client_secret` nor a `jwt_signing_key` is given, and FastMCP's error when the discovery document cannot be read |
 
 ### `VerificationUnavailableMiddleware`
 
