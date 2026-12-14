@@ -61,6 +61,16 @@ behavior.
   (`test_without_the_allowlist_fastmcp_accepts_any_redirect_uri` notices when
   that changes). Not proposed yet; no FastMCP issue or PR covered it as of
   2026-11-10.
+- **DCR switch, registration quotas and expiry of unused registrations on
+  `OAuthProxy`.** `ClientAllowlist.apply` (`clients.py`) turns DCR off through
+  `client_registration_options.enabled`, wraps the `/register` route returned
+  by `get_routes` with a per-source and total quota counted in
+  `_client_storage`, and re-puts registrations in `_client_store` with a TTL
+  that the first token exchange removes. FastMCP 4.2.7 added
+  `client_registration_ttl_seconds`, which expires registrations that go that
+  long without a token and takes precedence when set. Proposal: an
+  `enable_dcr` parameter plus registration rate limits on `OAuthProxy`. Not
+  proposed yet as of 2026-12-14.
 - **One server lifespan shared by several HTTP apps.** `serve_http`
   (`serve.py`) holds the private, reference-counted `server._lifespan_manager()`
   open around the per-hostname apps, which `build_host_router` builds with
