@@ -8,6 +8,9 @@
   proxy accepts, and whether and how much they may register.
 - :mod:`fastmcp_seaworthy.hardening` -- short token lifetimes, a refresh
   ledger, revocation and request limits for an OAuth proxy.
+- :mod:`fastmcp_seaworthy.upstream` -- presets for Cognito, Keycloak and
+  Entra ID as the upstream identity provider, answering ``503`` while its key
+  set is unreachable.
 - :mod:`fastmcp_seaworthy.host_router` -- the ``Host``-based ASGI dispatch
   underneath :mod:`~fastmcp_seaworthy.serve`.
 """
@@ -25,6 +28,7 @@ from .storage import (
     build_client_storage,
     storage_encryption_key,
 )
+from .upstream import UpstreamSettings, VerificationUnavailableMiddleware
 
 __all__ = [
     "DEFAULT_POSTGRES_TABLE",
@@ -37,6 +41,8 @@ __all__ = [
     "OAuthHardening",
     "OAuthStateSettings",
     "StoreBackend",
+    "UpstreamSettings",
+    "VerificationUnavailableMiddleware",
     "build_client_storage",
     "build_host_router",
     "check_distinct_hosts",

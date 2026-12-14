@@ -90,6 +90,7 @@ class Setting:
 _STORAGE = "fastmcp_seaworthy.storage.OAuthStateSettings.from_env"
 _CLIENTS = "fastmcp_seaworthy.clients.ClientAllowlist.from_env"
 _HARDENING = "fastmcp_seaworthy.hardening.OAuthHardening.from_env"
+_UPSTREAM = "fastmcp_seaworthy.upstream.UpstreamSettings.from_env"
 
 SETTINGS: tuple[Setting, ...] = (
     Setting(
@@ -358,6 +359,84 @@ SETTINGS: tuple[Setting, ...] = (
         description=(
             "Length of the fixed window `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` counts "
             "in, in seconds."
+        ),
+    ),
+    Setting(
+        name="UPSTREAM_PROVIDER",
+        reader=_UPSTREAM,
+        attribute="provider",
+        default=None,
+        valid="`cognito`, `keycloak`, `entra`",
+        description=(
+            "Preset for the identity provider users sign in at, for "
+            "`UpstreamSettings.build`. Unset, the server builds its auth provider "
+            "itself, and the other `UPSTREAM_*` variables must be unset too."
+        ),
+    ),
+    Setting(
+        name="UPSTREAM_ISSUER_URL",
+        reader=_UPSTREAM,
+        attribute="issuer_url",
+        default=None,
+        valid="an `https://` issuer URL",
+        description=(
+            "The identity provider's issuer; its discovery document is read from "
+            "`<issuer>/.well-known/openid-configuration` at startup. Cognito: "
+            "`https://cognito-idp.<region>.amazonaws.com/<user-pool-id>`. "
+            "Keycloak: `https://<host>/realms/<realm>` (`http://` only for "
+            "localhost). Entra ID: `https://login.microsoftonline.com/<tenant>/v2.0`, "
+            "one tenant, by ID or domain. Required with `UPSTREAM_PROVIDER`."
+        ),
+    ),
+    Setting(
+        name="UPSTREAM_CLIENT_ID",
+        reader=_UPSTREAM,
+        attribute="client_id",
+        default=None,
+        valid="a client ID",
+        description=(
+            "The server's client ID at the identity provider. Required with "
+            "`UPSTREAM_PROVIDER`."
+        ),
+    ),
+    Setting(
+        name="UPSTREAM_CLIENT_SECRET",
+        reader=_UPSTREAM,
+        attribute="client_secret",
+        default=None,
+        valid="a client secret",
+        description=(
+            "The server's client secret at the identity provider. Required for "
+            "Cognito; for Keycloak and Entra ID only for a confidential client."
+        ),
+        secret=True,
+    ),
+    Setting(
+        name="UPSTREAM_REQUIRED_SCOPES",
+        reader=_UPSTREAM,
+        attribute="required_scopes",
+        default=(),
+        shown_default="`openid` (Cognito, Keycloak)",
+        valid="scopes, separated by spaces or commas",
+        description=(
+            "Scopes every upstream access token must carry. Entra ID has no "
+            "default and needs at least one scope of the app's own API, named "
+            "without its identifier URI, such as `read`."
+        ),
+    ),
+    Setting(
+        name="UPSTREAM_AUDIENCE",
+        reader=_UPSTREAM,
+        attribute="audience",
+        default=None,
+        valid="an audience",
+        description=(
+            "Keycloak: the `aud` every access token must carry (add an audience "
+            "mapper); unset, `aud` is not checked. Entra ID: the app's "
+            "identifier URI, default `api://<client-id>`; set the app's "
+            "`accessTokenAcceptedVersion` to 2. Cognito: must be unset, its "
+            "access tokens have no `aud` and their `client_id` claim is checked "
+            "against `UPSTREAM_CLIENT_ID`."
         ),
     ),
 )

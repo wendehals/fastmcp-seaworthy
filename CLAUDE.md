@@ -98,6 +98,21 @@ behavior.
   advertises `client_secret_post`/`client_secret_basic` for revocation, which
   `_PublicRevocation` rewrites to `none`. Not reported upstream yet as of
   2026-12-14.
+- **Unreachable key set and clock skew in `JWTVerifier`.** The presets in
+  `upstream.py` override `_fetch_jwks` and `_get_jwks_key` so that a failed
+  fetch of the key set, and the refusals during FastMCP's 30-second wait
+  before the next fetch, raise `TokenVerificationError` instead of looking
+  like an invalid token; `VerificationUnavailableMiddleware` turns that into
+  `503`, since neither the MCP SDK's `BearerAuthBackend` nor Starlette handles
+  it (it ends as `500`). `EntraPreset` replaces `AzureProvider`'s
+  `_token_validator` after construction to use the issuer and key set from
+  discovery. The clock skew is fixed: `_NBF_CLOCK_SKEW_SECONDS` (30) for
+  `nbf`, none for `exp`, so issue #8's configurable skew is not offered
+  (`test_the_clock_skew_is_fastmcps` notices when that changes). Proposal: a
+  `leeway_seconds` parameter on `JWTVerifier` for `exp` and `nbf`, raising
+  `TokenVerificationError` when the key set cannot be fetched, a `503` for it
+  in the auth middleware, and discovery in `AzureProvider`. Not proposed yet
+  as of 2026-12-14.
 - **One server lifespan shared by several HTTP apps.** `serve_http`
   (`serve.py`) holds the private, reference-counted `server._lifespan_manager()`
   open around the per-hostname apps, which `build_host_router` builds with
