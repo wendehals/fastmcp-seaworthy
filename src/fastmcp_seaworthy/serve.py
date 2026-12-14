@@ -121,7 +121,9 @@ def build_host_router(
             host_origin_protection=(
                 host_origin_protection
                 if host_origin_protection is not None
-                else fastmcp.settings.http_host_origin_protection
+                # FastMCP 4.2.9 made the setting optional, None meaning off,
+                # and resolves it with ``or False`` in http_app as well.
+                else fastmcp.settings.http_host_origin_protection or False
             ),
             allowed_hosts=(
                 allowed_hosts

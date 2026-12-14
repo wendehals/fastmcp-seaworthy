@@ -70,7 +70,10 @@ class TestBuildHostRouter:
         kwargs = create_app.call_args.kwargs
         settings = serve.fastmcp.settings
         assert kwargs["streamable_http_path"] == settings.streamable_http_path
-        assert kwargs["host_origin_protection"] == settings.http_host_origin_protection
+        # ``or False``: FastMCP 4.2.9 made the setting optional, None meaning off.
+        assert kwargs["host_origin_protection"] == (
+            settings.http_host_origin_protection or False
+        )
         assert kwargs["allowed_hosts"] == settings.http_allowed_hosts
         assert kwargs["session_idle_timeout"] == settings.http_session_idle_timeout
 
