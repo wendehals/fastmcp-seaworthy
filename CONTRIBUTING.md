@@ -110,6 +110,21 @@ releases the constraints allow, on the lowest and the newest supported Python
 release that breaks this package fails on the day it ships), and installs the built wheel without the lock every night to catch
 upstream releases that break the install (`run-smoke.yml`).
 
+### Adding or changing a setting
+
+Every environment variable is catalogued in `src/fastmcp_seaworthy/settings.py`,
+and the README table is generated from that catalog. When a reader gains,
+loses or changes a variable, update its `Setting`, give `tests/test_settings.py`
+a value the reader refuses (or the reason it refuses none), and regenerate the
+table between the `settings-table` markers in `README.md`:
+
+```bash
+uv run python -m fastmcp_seaworthy.settings
+```
+
+`tests/test_settings.py` fails while the catalog, the readers and the README
+disagree.
+
 ## Contributing Changes
 
 **With write access to this repository:**
