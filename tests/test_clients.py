@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
@@ -19,7 +21,12 @@ from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull
 from pydantic import AnyUrl
 from starlette.applications import Starlette
 
-from fastmcp_seaworthy import ClientAllowlist, build_host_router
+from fastmcp_seaworthy import (
+    ClientAllowlist,
+    DynamicClientRegistration,
+    build_host_router,
+)
+from fastmcp_seaworthy import clients as clients_module
 
 BASE_URL = "https://mcp.example.com"
 UPSTREAM = "https://idp.example.com"
@@ -63,10 +70,11 @@ def dcr_client(client_id: str) -> OAuthClientInformationFull:
     )
 
 
-def http_client(provider: OAuthProxy) -> httpx2.AsyncClient:
+def http_client(provider: OAuthProxy, source: str = "127.0.0.1") -> httpx2.AsyncClient:
     app = Starlette(routes=provider.get_routes("/mcp"))
     return httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app), base_url=BASE_URL
+        transport=httpx2.ASGITransport(app=app, client=(source, 50000)),
+        base_url=BASE_URL,
     )
 
 
@@ -206,7 +214,7 @@ class TestDescribe:
 
 
 class TestApply:
-    async def test_unset_leaves_the_provider_untouched(self):
+    async def test_unset_keeps_every_client_and_registration(self):
         provider = make_provider()
         assert ClientAllowlist().apply(provider) is provider
         assert "get_client" not in vars(provider)
@@ -214,6 +222,21 @@ class TestApply:
         assert provider.client_registration_options.enabled
         await provider.register_client(dcr_client("dcr-client"))
         assert await provider.get_client("dcr-client") is not None
+
+    def test_without_limits_the_provider_is_untouched(self):
+        provider = make_provider()
+        no_limits = DynamicClientRegistration(
+            max_registrations_per_ip=0,
+            max_registrations=0,
+            unused_registration_ttl_seconds=0,
+        )
+        ClientAllowlist(registration=no_limits).apply(provider)
+        assert not {
+            "get_client",
+            "register_client",
+            "get_routes",
+            "exchange_authorization_code",
+        } & set(vars(provider))
 
     def test_returns_the_same_provider(self):
         provider = make_provider()
@@ -246,7 +269,10 @@ class TestApply:
                 is None
             )
         fetch.assert_not_awaited()
-        assert UNLISTED in caplog.text
+        # Attacker-chosen text: logged as a hash and its host, never in full.
+        assert UNLISTED not in caplog.text
+        assert "client.example.net" in caplog.text
+        assert "sha256:" in caplog.text
 
     async def test_listed_cimd_client_is_fetched(self):
         provider = ClientAllowlist(("https://claude.ai/",)).apply(make_provider())
@@ -486,3 +512,389 @@ async def test_per_hostname_providers_all_enforce_the_allowlist():
     assert len(providers) == 2
     for provider in providers:
         assert await provider.get_client(UNLISTED) is None
+
+
+def registration_body() -> dict:
+    return {"redirect_uris": [REDIRECT_URI], "token_endpoint_auth_method": "none"}
+
+
+def policy(**kwargs) -> DynamicClientRegistration:
+    return DynamicClientRegistration(**kwargs)
+
+
+class TestDynamicClientRegistrationSettings:
+    def test_defaults(self):
+        dcr = DynamicClientRegistration()
+        assert dcr.enabled is None
+        assert dcr.max_registrations_per_ip == 10
+        assert dcr.max_registrations == 100
+        assert dcr.quota_window_seconds == 3600
+        assert dcr.unused_registration_ttl_seconds == 30 * 24 * 60 * 60
+
+    @pytest.mark.parametrize("environ", [{}, {"DCR_ENABLED": ""}])
+    def test_unset_is_the_default(self, environ):
+        assert (
+            DynamicClientRegistration.from_env(environ) == DynamicClientRegistration()
+        )
+
+    @pytest.mark.parametrize(
+        ("raw", "enabled"),
+        [
+            ("auto", None),
+            ("AUTO", None),
+            ("true", True),
+            ("True", True),
+            ("false", False),
+        ],
+    )
+    def test_mode(self, raw, enabled):
+        assert (
+            DynamicClientRegistration.from_env({"DCR_ENABLED": raw}).enabled is enabled
+        )
+
+    def test_unknown_mode_is_refused(self):
+        with pytest.raises(ValueError, match="DCR_ENABLED must be auto, true or false"):
+            DynamicClientRegistration.from_env({"DCR_ENABLED": "yes"})
+
+    def test_limits_from_env(self):
+        dcr = DynamicClientRegistration.from_env(
+            {
+                "DCR_MAX_REGISTRATIONS_PER_IP": "3",
+                "DCR_MAX_REGISTRATIONS": "0",
+                "DCR_QUOTA_WINDOW_SECONDS": "60",
+                "DCR_UNUSED_REGISTRATION_TTL_SECONDS": " 86400 ",
+            }
+        )
+        assert dcr == DynamicClientRegistration(
+            max_registrations_per_ip=3,
+            max_registrations=0,
+            quota_window_seconds=60,
+            unused_registration_ttl_seconds=86400,
+        )
+
+    @pytest.mark.parametrize(
+        ("name", "raw"),
+        [
+            ("DCR_MAX_REGISTRATIONS_PER_IP", "ten"),
+            ("DCR_MAX_REGISTRATIONS_PER_IP", "-1"),
+            ("DCR_MAX_REGISTRATIONS", "1.5"),
+            ("DCR_UNUSED_REGISTRATION_TTL_SECONDS", "-5"),
+            ("DCR_QUOTA_WINDOW_SECONDS", "0"),
+        ],
+    )
+    def test_invalid_limit_is_refused_naming_the_setting(self, name, raw):
+        with pytest.raises(ValueError, match=name):
+            DynamicClientRegistration.from_env({name: raw})
+
+    def test_from_env_of_the_allowlist_reads_it(self):
+        allowlist = ClientAllowlist.from_env(
+            {"DCR_ENABLED": "false", "DCR_MAX_REGISTRATIONS": "5"}
+        )
+        assert allowlist.registration == DynamicClientRegistration(
+            enabled=False, max_registrations=5
+        )
+
+
+class TestAllowlistAndRegistrationCombinations:
+    """Allowlist yes/no times DCR auto/true/false."""
+
+    @pytest.mark.parametrize(
+        ("client_ids", "dcr_enabled", "registration_enabled"),
+        [
+            ((), None, True),
+            ((), True, True),
+            ((), False, False),
+            ((CLAUDE,), None, False),
+            ((CLAUDE,), False, False),
+        ],
+    )
+    async def test_registration_endpoint_only_while_dcr_is_on(
+        self, client_ids, dcr_enabled, registration_enabled
+    ):
+        allowlist = ClientAllowlist(
+            client_ids, registration=policy(enabled=dcr_enabled)
+        )
+        assert allowlist.registration_enabled is registration_enabled
+        provider = allowlist.apply(make_provider())
+        async with http_client(provider) as client:
+            metadata = (await client.get(AS_METADATA_PATH)).json()
+            register = await client.post("/register", json=registration_body())
+        if registration_enabled:
+            assert metadata["registration_endpoint"] == f"{BASE_URL}/register"
+            assert register.status_code == 201
+        else:
+            assert "registration_endpoint" not in metadata
+            assert register.status_code in (404, 405)
+            with pytest.raises(RegistrationError):
+                await provider.register_client(dcr_client("dcr-client"))
+
+    def test_allowlist_with_dcr_true_is_a_startup_error(self):
+        with pytest.raises(ValueError, match="DCR_ENABLED=true cannot be combined"):
+            ClientAllowlist((CLAUDE,), registration=policy(enabled=True))
+
+    def test_allowlist_with_dcr_true_from_env_is_a_startup_error(self):
+        with pytest.raises(ValueError, match="DCR_ENABLED=true cannot be combined"):
+            ClientAllowlist.from_env(
+                {"ALLOWED_CLIENT_IDS": CLAUDE, "DCR_ENABLED": "true"}
+            )
+
+    @pytest.mark.parametrize(
+        ("allowlist", "expected"),
+        [
+            (ClientAllowlist(), "registration enabled, at most 10 per source"),
+            (
+                ClientAllowlist(registration=policy(enabled=False)),
+                "disabled by DCR_ENABLED=false",
+            ),
+            (ClientAllowlist((CLAUDE,)), "registration disabled"),
+            (
+                ClientAllowlist(
+                    registration=policy(
+                        max_registrations_per_ip=0,
+                        max_registrations=0,
+                        unused_registration_ttl_seconds=0,
+                    )
+                ),
+                "no registration quota; registrations never expire",
+            ),
+        ],
+    )
+    def test_describe(self, allowlist, expected):
+        assert expected in allowlist.describe()
+
+
+class TestTokenEndpointAuthMethods:
+    """The proxy issues no client secrets, so it advertises no method that
+    needs one, and private_key_jwt only where its token endpoint verifies it:
+    for CIMD clients."""
+
+    @pytest.mark.parametrize(
+        ("allowlist", "enable_cimd", "expected"),
+        [
+            (ClientAllowlist(), True, ["none", "private_key_jwt"]),
+            (ClientAllowlist(), False, ["none"]),
+            (
+                ClientAllowlist(registration=policy(enabled=False)),
+                True,
+                ["none", "private_key_jwt"],
+            ),
+            (ClientAllowlist((CLAUDE,)), True, ["none", "private_key_jwt"]),
+            (ClientAllowlist((UPSTREAM_CLIENT_ID,), (REDIRECT_URI,)), False, ["none"]),
+        ],
+    )
+    async def test_advertised_methods(self, allowlist, enable_cimd, expected):
+        provider = allowlist.apply(make_provider(enable_cimd=enable_cimd))
+        async with http_client(provider) as client:
+            metadata = (await client.get(AS_METADATA_PATH)).json()
+        assert metadata["token_endpoint_auth_methods_supported"] == expected
+
+    async def test_a_registration_gets_no_secret(self):
+        async with http_client(ClientAllowlist().apply(make_provider())) as client:
+            body = {
+                **registration_body(),
+                "token_endpoint_auth_method": "client_secret_post",
+            }
+            registered = (await client.post("/register", json=body)).json()
+        assert registered["token_endpoint_auth_method"] == "none"
+        assert "client_secret" not in registered
+
+
+class TestDcrOffWithoutAllowlist:
+    """An open server that only wants CIMD clients."""
+
+    def apply(self, store: MemoryStore | None = None) -> OAuthProxy:
+        return ClientAllowlist(registration=policy(enabled=False)).apply(
+            make_provider(store=store)
+        )
+
+    async def test_every_cimd_client_is_accepted(self):
+        provider = self.apply()
+        assert provider._cimd_manager is not None
+        resolved = dcr_client(UNLISTED)
+        with patch.object(
+            provider._cimd_manager, "get_client", AsyncMock(return_value=resolved)
+        ):
+            assert await provider.get_client(UNLISTED) is resolved
+
+    async def test_clients_registered_before_are_refused(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        store = MemoryStore()
+        await make_provider(store=store).register_client(dcr_client("dcr-client"))
+        provider = self.apply(store)
+        with caplog.at_level(logging.WARNING, logger="fastmcp_seaworthy.clients"):
+            assert await provider.get_client("dcr-client") is None
+        assert "DCR_ENABLED=false" in caplog.text
+        assert "dcr-client" not in caplog.text
+
+    async def test_the_upstream_client_id_keeps_fastmcps_behavior(self):
+        client = await self.apply().get_client(UPSTREAM_CLIENT_ID)
+        assert client is not None
+
+    def test_refuses_a_provider_that_is_not_an_oauth_proxy(self):
+        with pytest.raises(TypeError, match="needs an OAuthProxy"):
+            ClientAllowlist(registration=policy(enabled=False)).apply(
+                InMemoryOAuthProvider(base_url=BASE_URL)  # ty: ignore[invalid-argument-type]
+            )
+
+    def test_other_providers_are_untouched_while_dcr_is_on(self):
+        provider = InMemoryOAuthProvider(base_url=BASE_URL)
+        assert ClientAllowlist().apply(provider) is provider  # ty: ignore[invalid-argument-type]
+
+
+class TestRegistrationQuota:
+    async def register(self, provider: OAuthProxy, source: str) -> httpx2.Response:
+        async with http_client(provider, source) as client:
+            return await client.post("/register", json=registration_body())
+
+    async def test_per_source_quota_refuses_the_next_registration(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        provider = ClientAllowlist(
+            registration=policy(max_registrations_per_ip=2, max_registrations=0)
+        ).apply(make_provider())
+        for _ in range(2):
+            assert (await self.register(provider, "192.0.2.1")).status_code == 201
+        with caplog.at_level(logging.WARNING, logger="fastmcp_seaworthy.clients"):
+            refused = await self.register(provider, "192.0.2.1")
+        assert refused.status_code == 429
+        assert refused.json()["error"] == "temporarily_unavailable"
+        assert 1 <= int(refused.headers["Retry-After"]) <= 3600
+        assert "quota" in caplog.text
+        assert "192.0.2.1" not in caplog.text
+        # Another source still has its own quota.
+        assert (await self.register(provider, "192.0.2.2")).status_code == 201
+
+    async def test_total_quota_refuses_the_next_registration(self):
+        provider = ClientAllowlist(
+            registration=policy(max_registrations_per_ip=0, max_registrations=3)
+        ).apply(make_provider())
+        for n in range(3):
+            assert (await self.register(provider, f"192.0.2.{n}")).status_code == 201
+        assert (await self.register(provider, "192.0.2.99")).status_code == 429
+
+    async def test_quota_is_shared_by_replicas_sharing_a_store(self):
+        store = MemoryStore()
+        dcr = policy(max_registrations_per_ip=1)
+        first = ClientAllowlist(registration=dcr).apply(make_provider(store=store))
+        second = ClientAllowlist(registration=dcr).apply(make_provider(store=store))
+        assert (await self.register(first, "192.0.2.1")).status_code == 201
+        assert (await self.register(second, "192.0.2.1")).status_code == 429
+
+    async def test_quota_resets_with_the_next_window(self, monkeypatch):
+        now = 1_000_000 * 60.0
+        monkeypatch.setattr(clients_module, "_now", lambda: now)
+        provider = ClientAllowlist(
+            registration=policy(max_registrations_per_ip=1, quota_window_seconds=60)
+        ).apply(make_provider())
+        assert (await self.register(provider, "192.0.2.1")).status_code == 201
+        refused = await self.register(provider, "192.0.2.1")
+        assert refused.status_code == 429
+        assert refused.headers["Retry-After"] == "60"
+        now += 60
+        assert (await self.register(provider, "192.0.2.1")).status_code == 201
+
+    async def test_failed_registrations_do_not_count(self):
+        provider = ClientAllowlist(
+            registration=policy(max_registrations_per_ip=1)
+        ).apply(make_provider())
+        async with http_client(provider, "192.0.2.1") as client:
+            invalid = await client.post(
+                "/register", json={"redirect_uris": ["not a url"]}
+            )
+        assert invalid.status_code == 400
+        assert (await self.register(provider, "192.0.2.1")).status_code == 201
+
+    async def test_counters_hold_no_client_address(self):
+        store = MemoryStore()
+        provider = ClientAllowlist(
+            registration=policy(max_registrations_per_ip=5)
+        ).apply(make_provider(store=store))
+        await self.register(provider, "192.0.2.1")
+        keys = await store.keys(collection="fastmcp-seaworthy-dcr-quota")
+        assert keys
+        assert not any("192.0.2.1" in key for key in keys)
+
+
+CLIENTS_COLLECTION = "mcp-oauth-proxy-clients"
+
+
+class TestUnusedRegistrationExpiry:
+    async def test_a_registration_expires_unless_used(self):
+        store = MemoryStore()
+        provider = ClientAllowlist(
+            registration=policy(unused_registration_ttl_seconds=86400)
+        ).apply(make_provider(store=store))
+        await provider.register_client(dcr_client("dcr-client"))
+        value, ttl = await store.ttl(key="dcr-client", collection=CLIENTS_COLLECTION)
+        assert value is not None
+        assert ttl is not None
+        assert 86000 < ttl <= 86400
+
+    async def test_an_unused_registration_disappears(self):
+        store = MemoryStore()
+        provider = ClientAllowlist(
+            registration=policy(unused_registration_ttl_seconds=1)
+        ).apply(make_provider(store=store))
+        await provider.register_client(dcr_client("dcr-client"))
+        assert await provider.get_client("dcr-client") is not None
+        await asyncio.sleep(1.2)
+        assert await provider.get_client("dcr-client") is None
+
+    @pytest.mark.parametrize(
+        "method", ["exchange_authorization_code", "exchange_identity_assertion"]
+    )
+    async def test_a_client_that_got_a_token_keeps_its_registration(self, method):
+        store = MemoryStore()
+        token = object()
+        with patch.object(OAuthProxy, method, AsyncMock(return_value=token)):
+            provider = ClientAllowlist(
+                registration=policy(unused_registration_ttl_seconds=86400)
+            ).apply(make_provider(store=store))
+            await provider.register_client(dcr_client("dcr-client"))
+            client = await provider.get_client("dcr-client")
+            assert client is not None
+            assert await getattr(provider, method)(client, object()) is token
+        value, ttl = await store.ttl(key="dcr-client", collection=CLIENTS_COLLECTION)
+        assert value is not None
+        assert ttl is None
+
+    async def test_a_failing_store_does_not_cost_the_client_its_token(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        token = object()
+        with patch.object(
+            OAuthProxy, "exchange_authorization_code", AsyncMock(return_value=token)
+        ):
+            provider = ClientAllowlist().apply(make_provider())
+            client = dcr_client("dcr-client")
+            with (
+                patch.object(
+                    provider._client_store, "get", AsyncMock(side_effect=OSError)
+                ),
+                caplog.at_level(logging.WARNING, logger="fastmcp_seaworthy.clients"),
+            ):
+                assert (
+                    await provider.exchange_authorization_code(
+                        client,
+                        object(),  # ty: ignore[invalid-argument-type]
+                    )
+                    is token
+                )
+        assert "Could not keep the registration" in caplog.text
+
+    async def test_fastmcps_own_registration_lifetime_takes_precedence(self):
+        if (
+            "client_registration_ttl_seconds"
+            not in inspect.signature(OAuthProxy).parameters
+        ):
+            pytest.skip("FastMCP before 4.2.7 has no registration lifetime")
+        store = MemoryStore()
+        provider = ClientAllowlist(
+            registration=policy(unused_registration_ttl_seconds=86400)
+        ).apply(make_provider(store=store, client_registration_ttl_seconds=600))
+        assert "register_client" not in vars(provider)
+        await provider.register_client(dcr_client("dcr-client"))
+        _, ttl = await store.ttl(key="dcr-client", collection=CLIENTS_COLLECTION)
+        assert ttl is not None
+        assert ttl <= 600

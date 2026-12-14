@@ -34,6 +34,7 @@ server that uses it.
   - [`build_client_storage`](#build_client_storage)
   - [`ClientStorage`](#clientstorage)
   - [`ClientAllowlist`](#clientallowlist)
+  - [`DynamicClientRegistration`](#dynamicclientregistration)
   - [`HostRouter`](#hostrouter)
   - [Helpers](#helpers)
 - [Contributing](#contributing)
@@ -201,7 +202,7 @@ clients of each way:
 | Way | Client | Settings that limit it | Result |
 | --- | --- | --- | --- |
 | 1 | [CIMD client](#cimd-clients) | `ALLOWED_CLIENT_IDS`, with an exact or a prefix entry | Only the listed clients and publishers get in |
-| 2 | [DCR client](#dcr-clients) | None | Cannot be limited; setting `ALLOWED_CLIENT_IDS` turns DCR off and refuses every DCR client |
+| 2 | [DCR client](#dcr-clients) | `DCR_ENABLED`, and the `DCR_*` quotas | Cannot be listed; setting `ALLOWED_CLIENT_IDS` or `DCR_ENABLED=false` turns DCR off and refuses every DCR client, otherwise registration is limited by quotas and unused registrations expire |
 | 3 | [Upstream `client_id`](#the-upstream-client_id) | `ALLOWED_CLIENT_IDS`, with an exact entry, and `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` | Gets in only when listed, and only with a listed redirect URI |
 
 The three subsections that follow explain each row.
@@ -217,8 +218,9 @@ allowlist = ClientAllowlist.from_env()  # e.g. ALLOWED_CLIENT_IDS=https://claude
 provider = allowlist.apply(AWSCognitoProvider(...))
 ```
 
-Unset, `apply` returns the provider untouched, so the call can stay in place
-in every deployment. Each entry matches a `client_id` in one of two ways:
+Unset, every client may sign in and DCR stays open, within its
+[quotas](#dcr-clients), so the call can stay in place in every deployment.
+Each entry matches a `client_id` in one of two ways:
 
 - **Exactly**, for any entry: a CIMD URL, or the upstream `client_id`.
 - **As a prefix**, for an `https://` URL ending in `/`: `https://claude.ai/`
@@ -233,7 +235,9 @@ Malformed entries — a `*`, an `http://` URL, an `https://` URL without a path
 or with a query, fragment, credentials or dot segment — fail at startup.
 
 A `client_id` that matches no entry is refused with an OAuth error and a
-warning in the log, before anything else happens. The token endpoint looks
+warning in the log, before anything else happens. The warning names the
+`client_id` by a hash, and for an `https://` URL its host, never in full:
+anyone can send any `client_id`, so it is attacker-chosen text. The token endpoint looks
 clients up the same way, so removing an entry stops that client from
 refreshing its tokens, not only from signing in again. Access tokens already
 issued stay valid until they expire.
@@ -264,17 +268,56 @@ out other vendors' hosted clients, not software the user runs locally.
 
 #### DCR clients
 
-This applies to way 2, which no setting limits: the allowlist and DCR cannot
-be used together. Setting `ALLOWED_CLIENT_IDS` turns DCR off, so where clients
-must keep registering through DCR, leave `ALLOWED_CLIENT_IDS` unset.
+This applies to way 2. A `client_id` from DCR is random and anonymous, so
+there is nothing to list: the allowlist and DCR cannot be used together.
+Whether DCR is offered is the setting `DCR_ENABLED`:
 
-The reason is that a `client_id` from DCR is random and anonymous, so there is
-nothing to list. With the allowlist set, the `/register` route and the
-`registration_endpoint` in the authorization-server metadata disappear, so a
-client does not attempt a registration that could only fail, and nobody can
-write registrations into the store. Clients registered through DCR before the
-allowlist was set are refused. Clients that support CIMD switch to it, since
-the metadata advertises `client_id_metadata_document_supported`.
+| `ALLOWED_CLIENT_IDS` | `DCR_ENABLED` | DCR | Who gets in |
+| --- | --- | --- | --- |
+| unset | `auto` (default) or `true` | on, with quotas | every CIMD client, every DCR client |
+| unset | `false` | off | every CIMD client |
+| set | `auto` (default) or `false` | off | the listed clients |
+| set | `true` | — | refused at startup |
+
+`true` is for local and test setups that need DCR whatever else is
+configured; next to an allowlist it is an error, because a protected server
+never offers DCR.
+
+With DCR off, the `/register` route and the `registration_endpoint` in the
+authorization-server metadata disappear, so a client does not attempt a
+registration that could only fail, and nobody can write registrations into
+the store. Clients registered through DCR before are refused. Clients that
+support CIMD switch to it, since the metadata advertises
+`client_id_metadata_document_supported`.
+
+With DCR on, `/register` stays unauthenticated, so two limits keep it from
+filling the store every replica shares:
+
+- **Quotas.** At most `DCR_MAX_REGISTRATIONS_PER_IP` registrations (default
+  10) from one source address and `DCR_MAX_REGISTRATIONS` (default 100) from
+  all sources together per `DCR_QUOTA_WINDOW_SECONDS` (default 3600). The
+  next registration in the window is answered with `429 Too Many Requests`
+  and a `Retry-After` for the window's end; failed registrations do not
+  count. The counters live in the store, hashed, so every replica shares
+  them; they are not locked, so concurrent registrations can overshoot a
+  quota by the number in flight. The source address is the one uvicorn
+  reports: behind a reverse proxy, let it trust `X-Forwarded-For` with
+  `FORWARDED_ALLOW_IPS`, or every client counts as the proxy.
+- **Expiry of unused registrations.** A registration whose client never gets
+  a token disappears after `DCR_UNUSED_REGISTRATION_TTL_SECONDS` (default
+  2592000, 30 days). The first token, from a sign-in or an identity
+  assertion, makes it permanent. When the provider sets FastMCP's own
+  `client_registration_ttl_seconds` (FastMCP 4.2.7 and later), which expires
+  registrations that go that long without a token, that lifetime applies
+  instead.
+
+`0` turns any of the three limits off.
+
+The proxy issues no client secrets: it registers every DCR client as a public
+client, with `token_endpoint_auth_method` `none`. Its metadata therefore
+advertises `token_endpoint_auth_methods_supported` `["none"]`, plus
+`private_key_jwt` only while CIMD is on, the one case its token endpoint
+verifies it. FastMCP does this itself; the tests guard it.
 
 #### The upstream `client_id`
 
@@ -363,7 +406,8 @@ asyncio.run(main())
 
 ### Environment variables
 
-Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`, which
+Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`,
+`ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` and the `DCR_*` variables, which
 `ClientAllowlist.from_env()` reads. Empty values count as unset.
 
 | Variable | Description |
@@ -376,8 +420,13 @@ Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`, which
 | `STORE_POSTGRES_URL` | PostgreSQL connection URL, `postgresql://user:password@db.example.com:5432/appdb`; `postgres://` works too, and libpq query parameters such as `?sslmode=require` are passed on to asyncpg. Required for `STORE_BACKEND=postgres`. Percent-encode `@`, `/`, `?` and `#` in the user name and password (`%40`, `%2F`, `%3F`, `%23`); an unencoded one is an error. Never logged (see [PostgreSQL table](#postgresql-table)). |
 | `STORE_POSTGRES_TABLE` | Table name, optionally schema-qualified as `schema.table` (see [PostgreSQL table](#postgresql-table)). Optional; default `fastmcp_oauth_state`, in the schema the connection's `search_path` resolves it to. Each part: lowercase letters, digits and underscores, not starting with a digit, at most 63 characters; anything else is an error at startup. |
 | `STORE_POSTGRES_AUTO_CREATE` | `true` to create a missing table at startup. Default `false`, so a missing table fails the rollout and the server's role needs no `CREATE` on the schema. |
-| `ALLOWED_CLIENT_IDS` | The OAuth clients the server accepts, separated by commas or whitespace: exact `client_id`s, or `https://` URLs ending in `/` that allow every `client_id` under them (see [Limiting which clients connect](#limiting-which-clients-connect)). Unset, every client is accepted and DCR stays open. Set, DCR is off. |
+| `ALLOWED_CLIENT_IDS` | The OAuth clients the server accepts, separated by commas or whitespace: exact `client_id`s, or `https://` URLs ending in `/` that allow every `client_id` under them (see [Limiting which clients connect](#limiting-which-clients-connect)). Unset, every client is accepted and DCR stays open (see `DCR_ENABLED`). Set, DCR is off. |
 | `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` | The redirect URIs a client sending the `client_id` of the upstream application's static client may use, separated by commas or whitespace, in the pattern syntax of FastMCP's `allowed_client_redirect_uris` (e.g. `http://localhost:*`). Required when `ALLOWED_CLIENT_IDS` allows the upstream `client_id`, and applied to that client only (see [The upstream `client_id`](#the-upstream-client_id)). |
+| `DCR_ENABLED` | `auto` (default), `true` or `false`, in any case: whether the server offers Dynamic Client Registration (see [DCR clients](#dcr-clients)). `auto` offers it exactly when `ALLOWED_CLIENT_IDS` is unset. `true` together with `ALLOWED_CLIENT_IDS` is an error at startup. |
+| `DCR_MAX_REGISTRATIONS_PER_IP` | Registrations one source address may make per quota window while DCR is on. Default `10`; `0` means no limit. |
+| `DCR_MAX_REGISTRATIONS` | Registrations all sources together may make per quota window while DCR is on. Default `100`; `0` means no limit. |
+| `DCR_QUOTA_WINDOW_SECONDS` | Length of the fixed window both quotas count in, in seconds. Default `3600`; must be positive. |
+| `DCR_UNUSED_REGISTRATION_TTL_SECONDS` | Seconds a registration stays in the store before its client got a first token. Default `2592000` (30 days); `0` means registrations never expire. |
 
 The values written to an external store are Fernet-encrypted with a key derived
 from `JWT_SIGNING_KEY` exactly as FastMCP derives its file store's key, so the
@@ -550,19 +599,34 @@ Returned by `build_client_storage`.
 
 ### `ClientAllowlist`
 
-`ClientAllowlist(client_ids=(), upstream_client_redirect_uris=())` — the OAuth
-clients an `OAuthProxy` accepts, or every client when empty, and the redirect
-URIs allowed for the upstream `client_id`. Frozen dataclass; construction
-raises `ValueError`, naming the entry's position but not the entry, for a
-malformed entry, and for redirect URIs without any client ID.
+`ClientAllowlist(client_ids=(), upstream_client_redirect_uris=(), registration=DynamicClientRegistration())`
+— the OAuth clients an `OAuthProxy` accepts, or every client when empty, the
+redirect URIs allowed for the upstream `client_id`, and the DCR policy.
+Frozen dataclass; construction raises `ValueError`, naming the entry's
+position but not the entry, for a malformed entry, for redirect URIs without
+any client ID, and for client IDs together with `registration.enabled=True`.
 
 | Member | Description |
 | --- | --- |
-| `from_env(environ=None)` | Class method; reads `ALLOWED_CLIENT_IDS` and `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` from `environ`, default `os.environ` |
+| `from_env(environ=None)` | Class method; reads `ALLOWED_CLIENT_IDS`, `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` and the `DCR_*` variables from `environ`, default `os.environ` |
 | `enabled` | Property; whether any entry is set |
+| `registration_enabled` | Property; whether DCR is offered, with `auto` resolved |
 | `allows(client_id)` | Returns whether `client_id` matches an entry; always `True` when empty |
 | `describe()` | Returns one line naming the clients accepted, for the startup log |
-| `apply(provider)` | Returns `provider` with the allowlist enforced and DCR turned off; untouched when empty. Call it before the provider's routes are built. Raises `TypeError` for a provider that is not an `OAuthProxy` and `ValueError` when an allowlist is already applied or the upstream `client_id` is allowed without `upstream_client_redirect_uris` |
+| `apply(provider)` | Returns `provider` with the allowlist and the DCR policy enforced: DCR off with an allowlist or `DCR_ENABLED=false`, otherwise limited by its quotas and expiry. Call it before the provider's routes are built. Raises `TypeError` for a provider that is not an `OAuthProxy` while there is an allowlist or DCR is off (any other provider is returned untouched), and `ValueError` when a policy is already applied or the upstream `client_id` is allowed without `upstream_client_redirect_uris` |
+
+### `DynamicClientRegistration`
+
+`DynamicClientRegistration(enabled=None, max_registrations_per_ip=10, max_registrations=100, quota_window_seconds=3600, unused_registration_ttl_seconds=2592000)`
+— whether an `OAuthProxy` offers DCR (`None` for `auto`) and its limits while
+it does; see [DCR clients](#dcr-clients). Frozen dataclass; construction
+raises `ValueError` for a negative count or a window that is not positive.
+
+| Member | Description |
+| --- | --- |
+| `from_env(environ=None)` | Class method; reads the `DCR_*` variables from `environ`, default `os.environ` |
+| `has_quota` | Property; whether any quota is set |
+| `describe()` | Returns the limits as text, for the startup log |
 
 ### `HostRouter`
 
