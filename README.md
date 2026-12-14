@@ -162,6 +162,11 @@ provider = AWSCognitoProvider(
 | `dynamodb` | a DynamoDB table, shared by every replica (see [DynamoDB table](#dynamodb-table)) | any restart | `dynamodb` |
 | `postgres` | a PostgreSQL table, shared by every replica (see [PostgreSQL table](#postgresql-table)) | any restart | `postgres` |
 
+On Windows, FastMCP's default file store (FastMCP 4.1.7 and later) can fail
+a sign-in with `PermissionError` (WinError 32): FastMCP culls expired entries
+in the background, at most hourly, and a file the cull is reading cannot be
+deleted meanwhile. Use `dynamodb` or `postgres` for a server on Windows.
+
 Open the store before serving, so a missing table or missing permissions fail
 the rollout rather than the first sign-in, and close it afterwards —
 `serve_http` does both when given the store. Build it once per process: every
@@ -294,11 +299,15 @@ With DCR on, `/register` stays unauthenticated, so two limits keep it from
 filling the store every replica shares:
 
 - **Quotas.** At most `DCR_MAX_REGISTRATIONS_PER_IP` registrations (default
-  10) from one source address and `DCR_MAX_REGISTRATIONS` (default 100) from
-  all sources together per `DCR_QUOTA_WINDOW_SECONDS` (default 3600). The
-  next registration in the window is answered with `429 Too Many Requests`
-  and a `Retry-After` for the window's end; failed registrations do not
-  count. The counters live in the store, hashed, so every replica shares
+  10) from one source address, an IPv6 /64 counting as one address, and
+  `DCR_MAX_REGISTRATIONS` (default 100) from all sources together per
+  `DCR_QUOTA_WINDOW_SECONDS` (default 3600). The next registration in the
+  window is answered with `429 Too Many Requests` and a `Retry-After` for the
+  window's end; failed registrations do not count. The total quota bounds
+  how fast the store grows, but whoever uses it up — ten IPv4 addresses
+  suffice with the defaults — keeps every other DCR client out until the
+  window ends. CIMD clients are not affected; choose `DCR_MAX_REGISTRATIONS`
+  with that trade-off in mind. The counters live in the store, hashed, so every replica shares
   them; they are not locked, so concurrent registrations can overshoot a
   quota by the number in flight. The source address is the one uvicorn
   reports: behind a reverse proxy, let it trust `X-Forwarded-For` with

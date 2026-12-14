@@ -102,6 +102,18 @@ def start_provider(
     # get_routes() does this when the ASGI app is built; it creates the issuer
     # the tokens are signed with.
     provider.set_mcp_path("/mcp")
+    # FastMCP (4.1.7 and later) culls its default file store in a background
+    # task on the first OAuth write. On Windows the cull's reads can hold a
+    # file open while the code exchange deletes it, which fails with WinError
+    # 32 (see "Upstream contribution candidates" in CLAUDE.md). Culling is not
+    # what these tests are about, so its hourly clock starts now and it does
+    # not run. The assertion turns a rename of the attribute into a failure
+    # rather than a silent no-op that brings the flake back on Windows only.
+    if hasattr(provider, "_maybe_cull_expired_state"):
+        assert hasattr(provider, "_last_cull_started"), (
+            "FastMCP renamed the cull's clock; update start_provider"
+        )
+        provider._last_cull_started = time.monotonic()
     return provider
 
 
