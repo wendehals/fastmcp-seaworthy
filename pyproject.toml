@@ -8,7 +8,7 @@ license-files = ["LICENSE"]
 authors = [
     { name = "Stephan Eberle", email = "stephaneberle9@gmail.com" }
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = ["fastmcp", "mcp", "oauth", "deployment", "dynamodb", "postgresql"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -18,22 +18,27 @@ classifiers = [
     "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
 ]
 dependencies = [
-    # The floor: 4.0.8 is the first release carrying all of OAuthProxy's
-    # security fixes (4.0.4 rejects ID-JAG tokens unless identity assertion is
-    # configured, 4.0.6 keeps Google access tokens out of request URLs, 4.0.8
-    # revokes the upstream refresh token instead of sending the proxy's own
-    # token upstream).
+    # The floor: 4.2.8. OAuthHardening's refresh ledger builds on the refresh
+    # token rotation, reuse detection and atomic claim FastMCP 4.2.7 added to
+    # OAuthProxy (rotated-token records, ended grants, the delete() claim that
+    # lets only one of two concurrent refreshes rotate), and 4.2.8 is the
+    # first release on top of 4.2.7's fix of refresh-revocation races. It also
+    # carries every earlier OAuthProxy security fix (4.0.4 rejects ID-JAG
+    # tokens unless identity assertion is configured, 4.0.6 keeps Google
+    # access tokens out of request URLs, 4.0.8 revokes the upstream refresh
+    # token instead of sending the proxy's own token upstream). FastMCP 4.2
+    # needs Python 3.11, hence requires-python.
     #
     # The ceiling guards a private API. serve_http() holds a FastMCP server's
     # lifespan open through FastMCP._lifespan_manager() and relies on it being
     # reference-counted, so the per-hostname apps share one lifespan instead of
     # each running it. No released public API offers that for several apps
-    # (checked through 4.1.0), and a private method carries no compatibility
+    # (checked through 4.2.9), and a private method carries no compatibility
     # promise: a major that renames it or drops the counting must be
     # unresolvable rather than break every consumer at startup. The public
     # replacement, lifespan_context(), is accepted upstream (fastmcp#5648,
     # PR #6447); see "Upstream contribution candidates" in CLAUDE.md.
-    "fastmcp>=4.0.8,<5",
+    "fastmcp>=4.2.8,<5",
     # FernetEncryptionWrapper and the stores' setup()/close() lifecycle. The
     # floor matches what fastmcp already enforces (py-key-value-aio>=0.4.4,<0.5),
     # where DynamoDBStore takes the auto_create switch used to leave table

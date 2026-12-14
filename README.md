@@ -22,6 +22,7 @@ server that uses it.
   - [Serving several hostnames](#serving-several-hostnames)
   - [Surviving restarts](#surviving-restarts)
   - [Limiting which clients connect](#limiting-which-clients-connect)
+  - [Hardening the token state](#hardening-the-token-state)
   - [All together](#all-together)
 - [Configuration](#configuration)
   - [Environment variables](#environment-variables)
@@ -35,6 +36,7 @@ server that uses it.
   - [`ClientStorage`](#clientstorage)
   - [`ClientAllowlist`](#clientallowlist)
   - [`DynamicClientRegistration`](#dynamicclientregistration)
+  - [`OAuthHardening`](#oauthhardening)
   - [`HostRouter`](#hostrouter)
   - [Helpers](#helpers)
 - [Contributing](#contributing)
@@ -54,6 +56,8 @@ Typical use cases:
 - Running several replicas of one MCP server that share their OAuth state.
 - Accepting only MCP clients whose vendors the operator has vetted, because
   the client sends the tool results to its vendor's LLM.
+- Short token lifetimes, refreshes that survive a lost response but catch a
+  stolen refresh token, and revocation that works without the upstream IdP.
 
 ## Installation
 
@@ -74,7 +78,7 @@ uv add 'fastmcp-seaworthy[dynamodb]'
 uv add 'fastmcp-seaworthy[postgres]'
 ```
 
-Requires Python 3.10+ and FastMCP 4.
+Requires Python 3.11+ and FastMCP 4.2.8+.
 
 ## Usage
 
@@ -316,7 +320,7 @@ filling the store every replica shares:
   a token disappears after `DCR_UNUSED_REGISTRATION_TTL_SECONDS` (default
   2592000, 30 days). The first token, from a sign-in or an identity
   assertion, makes it permanent. When the provider sets FastMCP's own
-  `client_registration_ttl_seconds` (FastMCP 4.2.7 and later), which expires
+  `client_registration_ttl_seconds`, which expires
   registrations that go that long without a token, that lifetime applies
   instead.
 
@@ -363,18 +367,111 @@ empty, and never hand the upstream application's secret to a client. This
 limit comes from FastMCP, not from `fastmcp-seaworthy`, which neither adds nor
 removes it.
 
+### Hardening the token state
+
+An `OAuthProxy` issues its own access and refresh tokens. FastMCP rotates the
+refresh token on every refresh and ends the grant when a rotated one comes
+back, but several guarantees a production deployment needs are not on by
+default. `OAuthHardening` adds them to any `OAuthProxy` subclass:
+
+```python
+from fastmcp_seaworthy import OAuthHardening
+
+hardening = OAuthHardening.from_env()  # e.g. OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS=600
+
+provider = hardening.apply(AWSCognitoProvider(...))
+```
+
+It combines with `ClientAllowlist.apply` in either order. Every setting has a
+default, so the call can stay in place in every deployment.
+
+**Refresh ledger.** Kept in the configured store (file, DynamoDB or
+PostgreSQL), so every replica shares it:
+
+- Every refresh rotates the refresh token (FastMCP).
+- A client that lost the response, or retries, may present the previous
+  refresh token once more within `OAUTH_REFRESH_GRACE_SECONDS` (default 5)
+  and gets the same new pair back. The upstream IdP is not asked again.
+  This weakens reuse detection on purpose: whoever presents a stolen refresh
+  token within the grace period gets the same pair as the legitimate client,
+  and the grant is not ended. `OAUTH_REFRESH_GRACE_SECONDS=0` closes that
+  window, at the price of locking out a client that lost a response.
+- A rotated refresh token presented after that ends the whole grant: the
+  newer access and refresh tokens stop working too, for whoever holds them,
+  since that is what a stolen token looks like.
+- Two parallel refreshes of the same token cannot both rotate: the second
+  gets `503 Service Unavailable` with `Retry-After: 1` while the first runs,
+  and its retry gets the first one's pair. The lock is exact within a
+  process; across replicas a marker in the store catches parallel refreshes,
+  and should two replicas pass at the same instant, FastMCP's atomic claim
+  still lets only one rotate, the other getting `invalid_grant`.
+
+**Lifetimes.** Access tokens live `OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS` (default
+and maximum 900), whatever the upstream token's lifetime; the setting reaches
+FastMCP as `fastmcp_access_token_expiry_seconds`, and a shorter value already
+set on the provider is kept. Authorization codes live
+`OAUTH_AUTHORIZATION_CODE_EXPIRY_SECONDS` (default and maximum 60) instead of
+FastMCP's five minutes.
+
+**Revocation.** `/revoke` (RFC 7009) is always offered, not only when the
+upstream IdP has a revocation endpoint: revoking a refresh token ends its
+grant locally, revoking an access token retires it, and the upstream IdP is
+asked to revoke as well where it can. Clients authenticate there with their
+`client_id` alone, which the metadata advertises as
+`revocation_endpoint_auth_methods_supported: ["none"]`.
+
+**Token request checks.** At `/token`:
+
+- A `resource` that is not this server's resource is refused with
+  `invalid_target`, for the code exchange and the refresh alike. Scheme and
+  host compare case-insensitively, without a default port, a trailing slash
+  or a query. Since FastMCP refuses an authorization request for another
+  resource, this binds the token request to the resource of its
+  authorization request.
+- A PKCE `code_verifier` that is not 43 to 128 unreserved characters (RFC
+  7636) is refused with `invalid_request`.
+
+**Request limits.** They are on by default. The counters live in the store,
+hashed; like the DCR quotas they are not locked, so concurrent requests can
+overshoot a limit by the number in flight. A source address is an IPv4
+address or an IPv6 /64.
+
+Behind a reverse proxy or load balancer, let the server trust the proxy's
+`X-Forwarded-For` (uvicorn's `FORWARDED_ALLOW_IPS`). Otherwise every request
+comes from the proxy's address, and all users share one budget: with the
+defaults, the eleventh sign-in through the same client within 15 minutes gets
+`429`, for everyone. A refusal of a private or loopback address says so in the
+log. Clients that call `/token` from their own servers, such as hosted chat
+apps, share their addresses across all their users, so raise
+`OAUTH_MAX_TOKEN_REQUESTS_PER_IP` for many such users.
+
+- Request bodies above `OAUTH_MAX_REQUEST_BODY_BYTES` (default 65536) get
+  `413`, on every OAuth route.
+- One client may start `OAUTH_MAX_PENDING_AUTHORIZATIONS` (default 10)
+  authorizations from one source address within 15 minutes, the time FastMCP
+  keeps one open; more get `429`. Every started authorization counts, also
+  one that completed since. Counted per client and address, so one address
+  cannot use up the budget of a well-known client for everyone else.
+- One source address may send `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` (default 60)
+  requests to `/token` per `OAUTH_RATE_LIMIT_WINDOW_SECONDS` (default 60);
+  more get `429`. Per-user and per-client limits are not covered.
+
+`0` turns any of the three limits off, and `OAUTH_REFRESH_GRACE_SECONDS=0`
+ends the grant on any reuse of a rotated token.
+
 ### All together
 
-Build the store and the allowlist once and use them for every hostname: the
-hostnames are separate OAuth identities of one deployment, not separate
-deployments. Applying the allowlist in `auth_for` makes every hostname's
-provider enforce it.
+Build the store, the allowlist and the hardening once and use them for every
+hostname: the hostnames are separate OAuth identities of one deployment, not
+separate deployments. Applying both in `auth_for` makes every hostname's
+provider enforce them.
 
 ```python
 import logging
 
 from fastmcp_seaworthy import (
     ClientAllowlist,
+    OAuthHardening,
     OAuthStateSettings,
     build_client_storage,
     serve_http,
@@ -386,17 +483,18 @@ async def main() -> None:
     settings = OAuthStateSettings.from_env()
     storage = build_client_storage(settings)
     allowlist = ClientAllowlist.from_env()
+    hardening = OAuthHardening.from_env()
     logging.info(settings.describe())
     logging.info(allowlist.describe())
+    logging.info(hardening.describe())
 
     def auth_for(base_url: str) -> AWSCognitoProvider:
-        return allowlist.apply(
-            AWSCognitoProvider(
-                ...,
-                base_url=base_url,
-                **settings.provider_kwargs(storage),
-            )
+        provider = AWSCognitoProvider(
+            ...,
+            base_url=base_url,
+            **settings.provider_kwargs(storage),
         )
+        return hardening.apply(allowlist.apply(provider))
 
     await serve_http(
         mcp,
@@ -417,7 +515,8 @@ asyncio.run(main())
 
 Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`,
 `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` and the `DCR_*` variables, which
-`ClientAllowlist.from_env()` reads. Empty values count as unset.
+`ClientAllowlist.from_env()` reads, and the `OAUTH_*` variables, which
+`OAuthHardening.from_env()` reads. Empty values count as unset.
 
 | Variable | Description |
 | --- | --- |
@@ -436,6 +535,13 @@ Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`,
 | `DCR_MAX_REGISTRATIONS` | Registrations all sources together may make per quota window while DCR is on. Default `100`; `0` means no limit. |
 | `DCR_QUOTA_WINDOW_SECONDS` | Length of the fixed window both quotas count in, in seconds. Default `3600`; must be positive. |
 | `DCR_UNUSED_REGISTRATION_TTL_SECONDS` | Seconds a registration stays in the store before its client got a first token. Default `2592000` (30 days); `0` means registrations never expire. |
+| `OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS` | Lifetime of the access tokens the server issues, in seconds, 1 to 900. Default `900` (see [Hardening the token state](#hardening-the-token-state)). |
+| `OAUTH_AUTHORIZATION_CODE_EXPIRY_SECONDS` | Lifetime of the authorization codes the server issues, in seconds, 1 to 60. Default `60`. |
+| `OAUTH_REFRESH_GRACE_SECONDS` | How long after a refresh the previous refresh token may be presented once more and gets the same new pair, in seconds, 0 to 60. Later, its reuse ends the grant. Default `5`; `0` ends the grant on any reuse. |
+| `OAUTH_MAX_REQUEST_BODY_BYTES` | Largest request body the OAuth routes accept. Default `65536`; `0` means no limit. |
+| `OAUTH_MAX_PENDING_AUTHORIZATIONS` | Authorizations one client may start from one source address (an IPv4 address or an IPv6 /64) within 15 minutes. Default `10`; `0` means no limit. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
+| `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | Requests one source address (an IPv4 address or an IPv6 /64) may send to `/token` per rate-limit window. Default `60`; `0` means no limit. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
+| `OAUTH_RATE_LIMIT_WINDOW_SECONDS` | Length of the fixed window `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` counts in, in seconds. Default `60`; must be positive. |
 
 The values written to an external store are Fernet-encrypted with a key derived
 from `JWT_SIGNING_KEY` exactly as FastMCP derives its file store's key, so the
@@ -636,6 +742,20 @@ raises `ValueError` for a negative count or a window that is not positive.
 | `from_env(environ=None)` | Class method; reads the `DCR_*` variables from `environ`, default `os.environ` |
 | `has_quota` | Property; whether any quota is set |
 | `describe()` | Returns the limits as text, for the startup log |
+
+### `OAuthHardening`
+
+`OAuthHardening(access_token_expiry_seconds=900, authorization_code_expiry_seconds=60, refresh_grace_seconds=5, max_request_body_bytes=65536, max_pending_authorizations=10, max_token_requests_per_ip=60, rate_limit_window_seconds=60)`
+— lifetimes, refresh ledger, revocation and request limits of an
+`OAuthProxy`; see [Hardening the token state](#hardening-the-token-state).
+Frozen dataclass; construction raises `ValueError`, naming the environment
+variable, for a value out of its range.
+
+| Member | Description |
+| --- | --- |
+| `from_env(environ=None)` | Class method; reads the `OAUTH_*` variables from `environ`, default `os.environ` |
+| `describe()` | Returns one line naming the settings, for the startup log |
+| `apply(provider)` | Returns `provider` with the settings enforced. Call it before the provider's routes are built. Raises `TypeError` for a provider that is not an `OAuthProxy` and `ValueError` when it is already applied |
 
 ### `HostRouter`
 

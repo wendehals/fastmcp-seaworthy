@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
@@ -26,7 +25,7 @@ from fastmcp_seaworthy import (
     DynamicClientRegistration,
     build_host_router,
 )
-from fastmcp_seaworthy import clients as clients_module
+from fastmcp_seaworthy import _limits as limits_module
 
 BASE_URL = "https://mcp.example.com"
 UPSTREAM = "https://idp.example.com"
@@ -765,6 +764,21 @@ class TestRegistrationQuota:
         # Another source still has its own quota.
         assert (await self.register(provider, "192.0.2.2")).status_code == 201
 
+    async def test_a_refusal_carries_the_cors_headers(self):
+        """A browser-based client must be able to read the 429."""
+        provider = ClientAllowlist(
+            registration=policy(max_registrations_per_ip=1, max_registrations=0)
+        ).apply(make_provider())
+        assert (await self.register(provider, "192.0.2.1")).status_code == 201
+        async with http_client(provider, "192.0.2.1") as client:
+            refused = await client.post(
+                "/register",
+                json=registration_body(),
+                headers={"Origin": "https://inspector.example.com"},
+            )
+        assert refused.status_code == 429
+        assert refused.headers["Access-Control-Allow-Origin"] == "*"
+
     async def test_an_ipv6_slash_64_counts_as_one_source(self):
         """One subscriber usually holds a whole /64; each /128 must not get a
         quota of its own."""
@@ -788,7 +802,7 @@ class TestRegistrationQuota:
         ],
     )
     def test_quota_source(self, address, source):
-        assert clients_module._quota_source(address) == source
+        assert limits_module.source_unit(address) == source
 
     async def test_total_quota_refuses_the_next_registration(self):
         provider = ClientAllowlist(
@@ -808,7 +822,7 @@ class TestRegistrationQuota:
 
     async def test_quota_resets_with_the_next_window(self, monkeypatch):
         now = 1_000_000 * 60.0
-        monkeypatch.setattr(clients_module, "_now", lambda: now)
+        monkeypatch.setattr(limits_module, "now", lambda: now)
         provider = ClientAllowlist(
             registration=policy(max_registrations_per_ip=1, quota_window_seconds=60)
         ).apply(make_provider())
@@ -909,11 +923,6 @@ class TestUnusedRegistrationExpiry:
         assert "Could not keep the registration" in caplog.text
 
     async def test_fastmcps_own_registration_lifetime_takes_precedence(self):
-        if (
-            "client_registration_ttl_seconds"
-            not in inspect.signature(OAuthProxy).parameters
-        ):
-            pytest.skip("FastMCP before 4.2.7 has no registration lifetime")
         store = MemoryStore()
         provider = ClientAllowlist(
             registration=policy(unused_registration_ttl_seconds=86400)
