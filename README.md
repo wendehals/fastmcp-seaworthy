@@ -392,6 +392,10 @@ PostgreSQL), so every replica shares it:
 - A client that lost the response, or retries, may present the previous
   refresh token once more within `OAUTH_REFRESH_GRACE_SECONDS` (default 5)
   and gets the same new pair back. The upstream IdP is not asked again.
+  This weakens reuse detection on purpose: whoever presents a stolen refresh
+  token within the grace period gets the same pair as the legitimate client,
+  and the grant is not ended. `OAUTH_REFRESH_GRACE_SECONDS=0` closes that
+  window, at the price of locking out a client that lost a response.
 - A rotated refresh token presented after that ends the whole grant: the
   newer access and refresh tokens stop working too, for whoever holds them,
   since that is what a stolen token looks like.
@@ -427,16 +431,27 @@ asked to revoke as well where it can. Clients authenticate there with their
 - A PKCE `code_verifier` that is not 43 to 128 unreserved characters (RFC
   7636) is refused with `invalid_request`.
 
-**Request limits.** The counters live in the store, hashed; like the DCR
-quotas they are not locked, so concurrent requests can overshoot a limit by
-the number in flight.
+**Request limits.** They are on by default. The counters live in the store,
+hashed; like the DCR quotas they are not locked, so concurrent requests can
+overshoot a limit by the number in flight. A source address is an IPv4
+address or an IPv6 /64.
+
+Behind a reverse proxy or load balancer, let the server trust the proxy's
+`X-Forwarded-For` (uvicorn's `FORWARDED_ALLOW_IPS`). Otherwise every request
+comes from the proxy's address, and all users share one budget: with the
+defaults, the eleventh sign-in through the same client within 15 minutes gets
+`429`, for everyone. A refusal of a private or loopback address says so in the
+log. Clients that call `/token` from their own servers, such as hosted chat
+apps, share their addresses across all their users, so raise
+`OAUTH_MAX_TOKEN_REQUESTS_PER_IP` for many such users.
 
 - Request bodies above `OAUTH_MAX_REQUEST_BODY_BYTES` (default 65536) get
   `413`, on every OAuth route.
 - One client may start `OAUTH_MAX_PENDING_AUTHORIZATIONS` (default 10)
-  authorizations from one source address within the 15 minutes FastMCP keeps
-  one open; more get `429`. Counted per client and address, so nobody can use
-  up the budget of a well-known client for everyone else.
+  authorizations from one source address within 15 minutes, the time FastMCP
+  keeps one open; more get `429`. Every started authorization counts, also
+  one that completed since. Counted per client and address, so one address
+  cannot use up the budget of a well-known client for everyone else.
 - One source address may send `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` (default 60)
   requests to `/token` per `OAUTH_RATE_LIMIT_WINDOW_SECONDS` (default 60);
   more get `429`. Per-user and per-client limits are not covered.
@@ -524,8 +539,8 @@ Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`,
 | `OAUTH_AUTHORIZATION_CODE_EXPIRY_SECONDS` | Lifetime of the authorization codes the server issues, in seconds, 1 to 60. Default `60`. |
 | `OAUTH_REFRESH_GRACE_SECONDS` | How long after a refresh the previous refresh token may be presented once more and gets the same new pair, in seconds, 0 to 60. Later, its reuse ends the grant. Default `5`; `0` ends the grant on any reuse. |
 | `OAUTH_MAX_REQUEST_BODY_BYTES` | Largest request body the OAuth routes accept. Default `65536`; `0` means no limit. |
-| `OAUTH_MAX_PENDING_AUTHORIZATIONS` | Authorizations one client may start from one source address within 15 minutes. Default `10`; `0` means no limit. |
-| `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | Requests one source address may send to `/token` per rate-limit window. Default `60`; `0` means no limit. |
+| `OAUTH_MAX_PENDING_AUTHORIZATIONS` | Authorizations one client may start from one source address (an IPv4 address or an IPv6 /64) within 15 minutes. Default `10`; `0` means no limit. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
+| `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | Requests one source address (an IPv4 address or an IPv6 /64) may send to `/token` per rate-limit window. Default `60`; `0` means no limit. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
 | `OAUTH_RATE_LIMIT_WINDOW_SECONDS` | Length of the fixed window `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` counts in, in seconds. Default `60`; must be positive. |
 
 The values written to an external store are Fernet-encrypted with a key derived

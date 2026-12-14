@@ -32,6 +32,7 @@ from pydantic import AnyUrl
 from starlette.applications import Starlette
 
 from fastmcp_seaworthy import ClientAllowlist, OAuthHardening
+from fastmcp_seaworthy import _limits as limits_module
 from fastmcp_seaworthy.storage import OAuthStateSettings
 from tests.test_store_restart import (
     SIGNING_KEY,
@@ -312,6 +313,34 @@ class TestRefreshLedger:
 
 
 class TestRefreshLedgerDetails:
+    async def test_a_store_error_after_rotation_still_returns_the_pair(
+        self, server: Server, caplog: pytest.LogCaptureFixture
+    ):
+        """FastMCP has rotated already, so the new pair is the client's only one."""
+        first = await server.sign_in()
+        store = server.provider._client_storage
+        put = store.put
+
+        async def failing_put(*args: Any, **kwargs: Any) -> None:
+            if kwargs.get("collection") == "fastmcp-seaworthy-refresh-replay":
+                raise RuntimeError("store hiccup")
+            await put(*args, **kwargs)
+
+        with (
+            patch.object(store, "put", side_effect=failing_put),
+            caplog.at_level(logging.WARNING, logger="fastmcp_seaworthy.hardening"),
+        ):
+            rotated = await server.refresh(first["refresh_token"])
+        assert rotated.status_code == 200, rotated.text
+        assert rotated.json()["refresh_token"] != first["refresh_token"]
+        assert "Could not record a refresh" in caplog.text
+        # Without the record there is no replay: a repeat is refused.
+        repeated = await server.refresh(first["refresh_token"])
+        assert repeated.status_code in (400, 401)
+        # The rotated pair works.
+        again = await server.refresh(rotated.json()["refresh_token"])
+        assert again.status_code == 200, again.text
+
     async def test_the_replay_is_bound_to_the_client(self, server: Server):
         first = await server.sign_in()
         await server.refresh(first["refresh_token"])
@@ -603,6 +632,112 @@ class TestRequestLimits:
         assert limited.status_code == 429
         assert other_address.status_code < 400
         assert other_client.status_code < 400
+
+    async def test_an_ipv6_slash_64_shares_the_token_limit(self):
+        async with serving(
+            memory_provider(), OAuthHardening(max_token_requests_per_ip=1)
+        ) as server:
+            first = await server.token(grant_type="refresh_token", source="2001:db8::1")
+            limited = await server.token(
+                grant_type="refresh_token", source="2001:db8::ffff:2"
+            )
+            other = await server.token(
+                grant_type="refresh_token", source="2001:db8:0:1::1"
+            )
+        assert first.status_code in (400, 401)
+        assert limited.status_code == 429
+        assert other.status_code in (400, 401)
+
+    async def test_an_ipv6_slash_64_shares_the_authorization_limit(self):
+        async with serving(
+            memory_provider(), OAuthHardening(max_pending_authorizations=1)
+        ) as server:
+            await server.register()
+            assert (await self.authorize(server, "2001:db8::1")).status_code < 400
+            limited = await self.authorize(server, "2001:db8::ffff:2")
+            other = await self.authorize(server, "2001:db8:0:1::1")
+        assert limited.status_code == 429
+        assert other.status_code < 400
+
+    async def test_a_posted_authorization_counts_under_its_client(self):
+        async def post(server: Server, client_id: str) -> httpx2.Response:
+            async with server.http("192.0.2.1") as client:
+                return await client.post(
+                    "/authorize",
+                    data={
+                        "client_id": client_id,
+                        "redirect_uri": REDIRECT_URI,
+                        "response_type": "code",
+                        "code_challenge": _challenge(CODE_VERIFIER),
+                        "code_challenge_method": "S256",
+                        "state": "state",
+                    },
+                )
+
+        async with serving(
+            memory_provider(), OAuthHardening(max_pending_authorizations=1)
+        ) as server:
+            await server.register()
+            await server.register("another-client")
+            assert (await post(server, CLIENT_ID)).status_code < 400
+            limited = await post(server, CLIENT_ID)
+            other_client = await post(server, "another-client")
+        assert limited.status_code == 429
+        assert other_client.status_code < 400
+
+    async def test_a_refused_private_address_points_at_the_proxy(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        async with serving(
+            memory_provider(), OAuthHardening(max_token_requests_per_ip=1)
+        ) as server:
+            await server.token(grant_type="refresh_token", source="10.0.0.1")
+            with caplog.at_level(logging.WARNING, logger="fastmcp_seaworthy.hardening"):
+                limited = await server.token(
+                    grant_type="refresh_token", source="10.0.0.1"
+                )
+        assert limited.status_code == 429
+        assert "FORWARDED_ALLOW_IPS" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("source", "hinted"),
+        [("10.0.0.1", True), ("127.0.0.1", True), ("1.1.1.1", False), ("x", False)],
+    )
+    def test_proxy_hint(self, source: str, hinted: bool):
+        scope = {"type": "http", "client": (source, 50000)}
+        assert bool(limits_module.proxy_hint(scope)) is hinted
+
+    async def test_refusals_carry_the_cors_headers(self):
+        """A browser-based client must be able to read the guards' refusals."""
+        origin = {"Origin": "https://inspector.example.com"}
+        async with (
+            serving(
+                memory_provider(),
+                OAuthHardening(max_request_body_bytes=200, max_token_requests_per_ip=1),
+            ) as server,
+            server.http() as client,
+        ):
+            bad_verifier = await client.post(
+                "/token",
+                data={
+                    "client_id": CLIENT_ID,
+                    "grant_type": "authorization_code",
+                    "code": "code",
+                    "code_verifier": "short",
+                },
+                headers=origin,
+            )
+            too_large = await client.post(
+                "/token", data={"padding": "x" * 300}, headers=origin
+            )
+            limited = await client.post(
+                "/token", data={"grant_type": "refresh_token"}, headers=origin
+            )
+        assert bad_verifier.status_code == 400
+        assert too_large.status_code == 413
+        assert limited.status_code == 429
+        for response in (bad_verifier, too_large, limited):
+            assert response.headers["Access-Control-Allow-Origin"] == "*"
 
     async def test_refused_authorizations_do_not_count(self):
         async with serving(

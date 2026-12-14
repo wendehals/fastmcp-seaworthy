@@ -45,6 +45,7 @@ from fastmcp.server.auth.oauth_proxy.models import _hash_token
 from mcp.server.auth.provider import RefreshToken
 from mcp.server.auth.settings import RevocationOptions
 from mcp.shared.auth import OAuthToken
+from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Route
 
 from ._limits import (
@@ -55,9 +56,10 @@ from ._limits import (
     digest,
     now,
     oauth_error,
+    proxy_hint,
     read_body,
     replay,
-    source_of,
+    source_key,
     too_many,
 )
 
@@ -98,7 +100,9 @@ _IN_TOKEN_REQUEST: ContextVar[bool] = ContextVar(
 )
 """Set while ``/token`` runs, where a refresh in flight is answered with 503.
 
-``/revoke`` loads refresh tokens through the same method, and must not."""
+Anything else that loads a refresh token through the provider, such as a
+subclass or another route, gets the token as FastMCP loads it; only the token
+guard turns :class:`RefreshInFlight` into a response."""
 
 
 class RefreshInFlight(Exception):
@@ -130,13 +134,20 @@ class OAuthHardening:
         max_request_body_bytes: Largest request body the OAuth routes accept;
             larger ones get ``413``. ``0`` turns the limit off.
         max_pending_authorizations: Authorizations one client may start from
-            one source address within the 15 minutes FastMCP keeps one open;
-            more get ``429``. Counted per client and address, so nobody can
-            exhaust the budget of a well-known client such as Claude's for
-            everyone else. ``0`` turns the limit off.
+            one source address within 15 minutes, the time FastMCP keeps one
+            open; more get ``429``. Every started authorization counts, also
+            one that completed since. Counted per client and address, so one
+            address cannot exhaust the budget of a well-known client such as
+            Claude's for everyone else. ``0`` turns the limit off.
         max_token_requests_per_ip: Requests one source address may send to
             ``/token`` per rate-limit window; more get ``429``. ``0`` turns the
             limit off.
+
+    The limits count an IPv4 address or an IPv6 /64 as one source, and they
+    are on by default. Behind a reverse proxy, the server must trust its
+    ``X-Forwarded-For`` (uvicorn's ``FORWARDED_ALLOW_IPS``), or every client
+    counts as the proxy and all of them share one budget; a refusal of a
+    private address says so in the log.
         rate_limit_window_seconds: The fixed window ``max_token_requests_per_ip``
             counts in.
 
@@ -325,6 +336,11 @@ class OAuthHardening:
 
         def wrap(route: Route) -> Route:
             app: ASGIApp = route.app
+            # The guards go inside the SDK's CORS layer, so their refusals
+            # carry its headers and a browser-based client can read them.
+            cors = app if isinstance(app, CORSMiddleware) else None
+            if cors is not None:
+                app = cors.app
             path = route.path
             if path.endswith("/token"):
                 app = _TokenGuard(
@@ -339,6 +355,9 @@ class OAuthHardening:
             elif path.startswith("/.well-known/oauth-authorization-server"):
                 app = _PublicRevocation(app)
             app = _BodyLimit(app, body_limit)
+            if cors is not None:
+                cors.app = app
+                app = cors
             # A new Route whose endpoint is the wrapper, an ASGI app rather
             # than a function: the well-known routes FastMCP derives from
             # these copy the endpoint, and keep the wrappers with it.
@@ -430,7 +449,16 @@ class _RefreshLedger:
             await self._claim(key)
             try:
                 token = await exchange(client, refresh_token, scopes)
-                await self._remember(key, client, refresh_token.token, token)
+                try:
+                    await self._remember(key, client, refresh_token.token, token)
+                except Exception:
+                    # FastMCP has rotated already: the pair is the client's
+                    # only valid one, so it must reach the client. Without
+                    # the record, a repeat gets invalid_grant instead.
+                    logger.warning(
+                        "Could not record a refresh for the grace period",
+                        exc_info=True,
+                    )
             finally:
                 await self._release(key)
             return token
@@ -587,11 +615,12 @@ class _TokenGuard:
             await self._app(scope, receive, send)
             return
         if self._per_ip:
-            key = f"token:{digest(source_of(scope))}"
+            key = f"token:{source_key(scope)}"
             retry_after = await self._counter.retry_after([(key, self._per_ip)])
             if retry_after is not None:
                 logger.warning(
-                    "Refused a token request: OAUTH_MAX_TOKEN_REQUESTS_PER_IP used up"
+                    "Refused a token request: OAUTH_MAX_TOKEN_REQUESTS_PER_IP used up%s",
+                    proxy_hint(scope),
                 )
                 await too_many(retry_after, "token requests")(scope, receive, send)
                 return
@@ -692,14 +721,20 @@ class _AuthorizeGuard:
         if scope["type"] != "http" or not self._limit:
             await self._app(scope, receive, send)
             return
-        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
-        client_id = (query.get("client_id") or [""])[0]
-        key = f"authorize:{digest(client_id)}:{digest(source_of(scope))}"
+        params = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        if scope.get("method") == "POST":
+            # The SDK reads a POSTed authorization request from the form.
+            body = await read_body(receive, None)  # _BodyLimit has bounded it.
+            receive = replay(body, receive)
+            params = parse_qs(body.decode("utf-8", "replace"))
+        client_id = (params.get("client_id") or [""])[0]
+        key = f"authorize:{digest(client_id)}:{source_key(scope)}"
         retry_after = await self._counter.retry_after([(key, self._limit)])
         if retry_after is not None:
             logger.warning(
                 "Refused an authorization request: OAUTH_MAX_PENDING_AUTHORIZATIONS "
-                "used up"
+                "used up%s",
+                proxy_hint(scope),
             )
             await too_many(retry_after, "pending authorizations")(scope, receive, send)
             return

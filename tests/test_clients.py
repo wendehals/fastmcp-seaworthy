@@ -26,7 +26,6 @@ from fastmcp_seaworthy import (
     build_host_router,
 )
 from fastmcp_seaworthy import _limits as limits_module
-from fastmcp_seaworthy import clients as clients_module
 
 BASE_URL = "https://mcp.example.com"
 UPSTREAM = "https://idp.example.com"
@@ -765,6 +764,21 @@ class TestRegistrationQuota:
         # Another source still has its own quota.
         assert (await self.register(provider, "192.0.2.2")).status_code == 201
 
+    async def test_a_refusal_carries_the_cors_headers(self):
+        """A browser-based client must be able to read the 429."""
+        provider = ClientAllowlist(
+            registration=policy(max_registrations_per_ip=1, max_registrations=0)
+        ).apply(make_provider())
+        assert (await self.register(provider, "192.0.2.1")).status_code == 201
+        async with http_client(provider, "192.0.2.1") as client:
+            refused = await client.post(
+                "/register",
+                json=registration_body(),
+                headers={"Origin": "https://inspector.example.com"},
+            )
+        assert refused.status_code == 429
+        assert refused.headers["Access-Control-Allow-Origin"] == "*"
+
     async def test_an_ipv6_slash_64_counts_as_one_source(self):
         """One subscriber usually holds a whole /64; each /128 must not get a
         quota of its own."""
@@ -788,7 +802,7 @@ class TestRegistrationQuota:
         ],
     )
     def test_quota_source(self, address, source):
-        assert clients_module._quota_source(address) == source
+        assert limits_module.source_unit(address) == source
 
     async def test_total_quota_refuses_the_next_registration(self):
         provider = ClientAllowlist(

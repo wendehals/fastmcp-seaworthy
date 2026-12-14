@@ -9,6 +9,7 @@ to the wrapped app, and the JSON error responses.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import math
 import time
 from typing import TYPE_CHECKING
@@ -38,6 +39,49 @@ def source_of(scope: Scope) -> str:
     """
     client = scope.get("client")
     return str(client[0]) if client else "unknown"
+
+
+def source_unit(address: str) -> str:
+    """The unit a per-address limit counts: an IPv4 address or an IPv6 /64.
+
+    A single IPv6 subscriber usually holds a whole /64, so counting each /128
+    on its own would hand one actor as many budgets as addresses it cares to
+    use. An IPv4-mapped IPv6 address counts as its IPv4 address; anything
+    that is no IP address, such as a Unix socket path, counts as given.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.IPv6Network((ip, 64), strict=False))
+    return str(ip)
+
+
+def source_key(scope: Scope) -> str:
+    """The hashed :func:`source_unit` of a request, so the store holds no address."""
+    return digest(source_unit(source_of(scope)))
+
+
+def proxy_hint(scope: Scope) -> str:
+    """A note for the log when a limit refuses a loopback or private address.
+
+    That address is most likely a reverse proxy whose ``X-Forwarded-For`` the
+    server does not trust, so every client behind it shares one budget.
+    """
+    try:
+        ip = ipaddress.ip_address(source_of(scope))
+    except ValueError:
+        return ""
+    if not (ip.is_loopback or ip.is_private):
+        return ""
+    return (
+        "; the source is a private address, probably a reverse proxy: unless "
+        "the server trusts its X-Forwarded-For (FORWARDED_ALLOW_IPS), every "
+        "client behind it shares this limit"
+    )
 
 
 class FixedWindowCounter:

@@ -37,7 +37,6 @@ it may use, in ``ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS``.
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 import os
 import re
@@ -52,9 +51,17 @@ from fastmcp.server.auth.redirect_validation import validate_redirect_uri
 from mcp.server.auth.provider import RegistrationError
 from mcp.shared.auth import InvalidRedirectUriError
 from pydantic import AnyUrl, Field
+from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Route
 
-from ._limits import FixedWindowCounter, StatusRecorder, digest, source_of, too_many
+from ._limits import (
+    FixedWindowCounter,
+    StatusRecorder,
+    digest,
+    proxy_hint,
+    source_key,
+    too_many,
+)
 
 if TYPE_CHECKING:
     from key_value.aio.protocols import AsyncKeyValue
@@ -322,25 +329,6 @@ class DynamicClientRegistration:
         return limits
 
 
-def _quota_source(address: str) -> str:
-    """The unit one per-source quota counts: an IPv4 address or an IPv6 /64.
-
-    A single IPv6 subscriber usually holds a whole /64, so counting each /128
-    on its own would hand one actor as many quotas as addresses it cares to
-    use. An IPv4-mapped IPv6 address counts as its IPv4 address; anything
-    that is no IP address, such as a Unix socket path, counts as given.
-    """
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
-        return address
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            return str(ip.ipv4_mapped)
-        return str(ipaddress.IPv6Network((ip, 64), strict=False))
-    return str(ip)
-
-
 class _RegistrationQuotaApp:
     """Wrap the ``/register`` route's ASGI app with the registration quota.
 
@@ -358,23 +346,20 @@ class _RegistrationQuotaApp:
         self._per_ip = policy.max_registrations_per_ip
         self._total = policy.max_registrations
 
-    def _keys(self, source: str) -> list[tuple[str, int]]:
-        # The address is hashed so the store holds no client addresses.
-        return [
-            (f"ip:{digest(_quota_source(source))}", self._per_ip),
-            ("total", self._total),
-        ]
+    def _keys(self, scope: Scope) -> list[tuple[str, int]]:
+        return [(f"ip:{source_key(scope)}", self._per_ip), ("total", self._total)]
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope.get("method") != "POST":
             await self._app(scope, receive, send)
             return
-        keys = self._keys(source_of(scope))
+        keys = self._keys(scope)
         retry_after = await self._counter.retry_after(keys)
         if retry_after is not None:
             logger.warning(
                 "Refused dynamic client registration: registration quota used up "
-                "(DCR_MAX_REGISTRATIONS_PER_IP / DCR_MAX_REGISTRATIONS)"
+                "(DCR_MAX_REGISTRATIONS_PER_IP / DCR_MAX_REGISTRATIONS)%s",
+                proxy_hint(scope),
             )
             await too_many(retry_after, "client registrations")(scope, receive, send)
             return
@@ -747,7 +732,13 @@ class ClientAllowlist:
                 routes = build_routes(mcp_path)
                 for route in routes:
                     if isinstance(route, Route) and route.path == "/register":
-                        route.app = _RegistrationQuotaApp(route.app, store, policy)
+                        # Inside the SDK's CORS layer, so a 429 carries its
+                        # headers and a browser-based client can read it.
+                        app = route.app
+                        if isinstance(app, CORSMiddleware):
+                            app.app = _RegistrationQuotaApp(app.app, store, policy)
+                        else:
+                            route.app = _RegistrationQuotaApp(app, store, policy)
                 return routes
 
             vars(provider).update(get_routes=get_routes)
