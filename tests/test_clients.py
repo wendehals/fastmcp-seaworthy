@@ -765,6 +765,31 @@ class TestRegistrationQuota:
         # Another source still has its own quota.
         assert (await self.register(provider, "192.0.2.2")).status_code == 201
 
+    async def test_an_ipv6_slash_64_counts_as_one_source(self):
+        """One subscriber usually holds a whole /64; each /128 must not get a
+        quota of its own."""
+        provider = ClientAllowlist(
+            registration=policy(max_registrations_per_ip=2, max_registrations=0)
+        ).apply(make_provider())
+        assert (await self.register(provider, "2001:db8:1:2::1")).status_code == 201
+        assert (await self.register(provider, "2001:db8:1:2::2")).status_code == 201
+        refused = await self.register(provider, "2001:db8:1:2:ffff::3")
+        assert refused.status_code == 429
+        # Another /64 has its own quota.
+        assert (await self.register(provider, "2001:db8:1:3::1")).status_code == 201
+
+    @pytest.mark.parametrize(
+        ("address", "source"),
+        [
+            ("192.0.2.1", "192.0.2.1"),
+            ("::ffff:192.0.2.1", "192.0.2.1"),
+            ("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64"),
+            ("unix-socket", "unix-socket"),
+        ],
+    )
+    def test_quota_source(self, address, source):
+        assert clients_module._quota_source(address) == source
+
     async def test_total_quota_refuses_the_next_registration(self):
         provider = ClientAllowlist(
             registration=policy(max_registrations_per_ip=0, max_registrations=3)

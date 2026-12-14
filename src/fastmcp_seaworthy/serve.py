@@ -85,9 +85,13 @@ def build_host_router(
         middleware: ASGI middleware applied to every identity's app. Starlette
             instantiates these per app, so one list is safe to share.
         host_origin_protection: FastMCP's DNS-rebinding guard. Defaults to
-            FastMCP's ``http_host_origin_protection`` setting. When enabled,
-            ``allowed_hosts`` must list every public hostname, since one list
-            applies to every identity's app.
+            FastMCP's ``http_host_origin_protection`` setting, and to off when
+            that is unset too, as ``http_app`` does. ``FastMCP.run`` (4.2.9
+            and later) instead turns an unset guard to ``"auto"`` for a
+            loopback bind, which here would refuse every public hostname not
+            in ``allowed_hosts``; for a server bound to ``127.0.0.1``, enable
+            it explicitly. When enabled, ``allowed_hosts`` must list every
+            public hostname, since one list applies to every identity's app.
         allowed_hosts: Defaults to FastMCP's ``http_allowed_hosts`` setting.
         allowed_origins: Defaults to FastMCP's ``http_allowed_origins`` setting.
         session_idle_timeout: Defaults to FastMCP's

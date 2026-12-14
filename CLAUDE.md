@@ -72,7 +72,7 @@ behavior.
   `enable_dcr` parameter plus registration rate limits on `OAuthProxy`. Not
   proposed yet as of 2026-12-14.
 - **Culling the default file store races with deletes on Windows.**
-  `OAuthProxy._maybe_cull_expired_state` (FastMCP 4.1.x and later,
+  `OAuthProxy._maybe_cull_expired_state` (FastMCP 4.1.7 and later,
   PrefectHQ/fastmcp#6242) starts `FileTreeStore.cull()` as a background task
   on the first OAuth write; on Windows its file reads can hold a file open
   while `exchange_authorization_code` deletes the code, which fails with

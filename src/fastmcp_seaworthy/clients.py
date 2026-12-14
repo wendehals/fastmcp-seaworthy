@@ -38,6 +38,7 @@ it may use, in ``ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS``.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import math
 import os
@@ -204,11 +205,15 @@ class DynamicClientRegistration:
     Attributes:
         enabled: ``None`` for ``auto``, ``True`` or ``False``.
         max_registrations_per_ip: Registrations one source address may make
-            per quota window. The address is the one the ASGI server reports:
+            per quota window; an IPv6 /64 counts as one address. The address
+            is the one the ASGI server reports:
             behind a reverse proxy, let uvicorn trust its ``X-Forwarded-For``
             (``FORWARDED_ALLOW_IPS``), or every client counts as the proxy.
         max_registrations: Registrations all sources together may make per
-            quota window.
+            quota window. Once used up, nobody can register until the window
+            ends, so it bounds store growth at the price of letting a few
+            sources lock everyone else out of DCR for that long; CIMD clients
+            are not affected.
         quota_window_seconds: The length of the fixed window both quotas count
             in. The (n+1)-th registration in a window is answered with ``429``
             and a ``Retry-After`` for the window's end.
@@ -325,6 +330,25 @@ class DynamicClientRegistration:
         return limits
 
 
+def _quota_source(address: str) -> str:
+    """The unit one per-source quota counts: an IPv4 address or an IPv6 /64.
+
+    A single IPv6 subscriber usually holds a whole /64, so counting each /128
+    on its own would hand one actor as many quotas as addresses it cares to
+    use. An IPv4-mapped IPv6 address counts as its IPv4 address; anything
+    that is no IP address, such as a Unix socket path, counts as given.
+    """
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.IPv6Network((ip, 64), strict=False))
+    return str(ip)
+
+
 class _RegistrationQuota:
     """Fixed-window counters of successful registrations, kept in the store."""
 
@@ -336,7 +360,7 @@ class _RegistrationQuota:
         window = self._policy.quota_window_seconds
         index = math.floor(_now() / window)
         # The address is hashed so the store holds no client addresses.
-        source_hash = hashlib.sha256(source.encode()).hexdigest()[:32]
+        source_hash = hashlib.sha256(_quota_source(source).encode()).hexdigest()[:32]
         keys = []
         if self._policy.max_registrations_per_ip:
             keys.append(
