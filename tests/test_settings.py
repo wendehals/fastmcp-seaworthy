@@ -8,6 +8,7 @@ or from the README table generated from it.
 from __future__ import annotations
 
 import importlib
+import os
 import re
 import subprocess
 import sys
@@ -48,7 +49,7 @@ INVALID: dict[str, dict[str, str]] = {
     "STORE_POSTGRES_URL": {
         "STORE_BACKEND": "postgres",
         "JWT_SIGNING_KEY": SIGNING_KEY,
-        "STORE_POSTGRES_URL": "mysql://db.example.com/appdb",
+        "STORE_POSTGRES_URL": "postgresql://user:p@ss@db.example.com/appdb",
     },
     "STORE_POSTGRES_TABLE": {
         "STORE_BACKEND": "postgres",
@@ -58,6 +59,9 @@ INVALID: dict[str, dict[str, str]] = {
     },
     "STORE_POSTGRES_AUTO_CREATE": {"STORE_POSTGRES_AUTO_CREATE": "maybe"},
     "ALLOWED_CLIENT_IDS": {"ALLOWED_CLIENT_IDS": "http://clients.example.com/"},
+    "ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS": {
+        "ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS": "http://localhost:*"
+    },
     "DCR_ENABLED": {"DCR_ENABLED": "sometimes"},
     "DCR_MAX_REGISTRATIONS_PER_IP": {"DCR_MAX_REGISTRATIONS_PER_IP": "-1"},
     "DCR_MAX_REGISTRATIONS": {"DCR_MAX_REGISTRATIONS": "many"},
@@ -77,12 +81,12 @@ INVALID: dict[str, dict[str, str]] = {
 }
 """An environment each reader refuses, keyed by the variable at fault."""
 
+SECRET_PARTS = {"STORE_POSTGRES_URL": "p@ss"}
+"""The secret inside a refused value, which must stay out of the error too."""
+
 NOT_VALIDATED_BY_THE_READER = {
     # Any region name; the AWS SDK refuses an unknown one when it connects.
     "STORE_DYNAMODB_REGION",
-    # FastMCP's pattern syntax, which accepts any string; the combination
-    # with ALLOWED_CLIENT_IDS is checked by ClientAllowlist.apply.
-    "ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS",
 }
 
 
@@ -125,7 +129,7 @@ class TestCatalog:
 
     @pytest.mark.parametrize("name", sorted(INVALID))
     def test_a_refused_value_names_its_variable(self, name: str):
-        with pytest.raises(ValueError, match=re.escape(name)):
+        with pytest.raises(ValueError, match=rf"\b{re.escape(name)}\b"):
             resolve(setting(name).reader)(INVALID[name])
 
     @pytest.mark.parametrize(
@@ -138,6 +142,8 @@ class TestCatalog:
         with pytest.raises(ValueError) as refused:
             resolve(entry.reader)(environment)
         assert environment[entry.name] not in str(refused.value)
+        if entry.name in SECRET_PARTS:
+            assert SECRET_PARTS[entry.name] not in str(refused.value)
 
 
 class TestHelpers:
@@ -189,9 +195,28 @@ class TestHelpers:
         with pytest.raises(AttributeError, match="JWT_SIGNING_KEY"):
             attribute_of(object(), setting("JWT_SIGNING_KEY"))
 
+    def test_reads_survives_the_environ_or_os_environ_idiom(self, monkeypatch):
+        monkeypatch.setenv("FOO", "from-the-process")
+        assert reads(lambda environ=None: (environ or os.environ).get("FOO")) == {"FOO"}
+
+    def test_a_pipe_or_line_break_cannot_split_a_row(self):
+        entry = Setting("X", "r", "x", 1, "a | b", "first\nsecond")
+        assert markdown_table([entry]).splitlines()[-1] == (
+            "| `X` | `1` | a \\| b | first second |"
+        )
+
     @pytest.mark.parametrize(
         ("default", "shown"),
-        [(None, "unset"), ((), "unset"), (False, "`false`"), (10, "`10`")],
+        [
+            (None, "unset"),
+            ((), "unset"),
+            ("", "unset"),
+            ([], "unset"),
+            (frozenset(), "unset"),
+            (False, "`false`"),
+            (0, "`0`"),
+            (10, "`10`"),
+        ],
     )
     def test_default_text(self, default: Any, shown: str):
         entry = Setting("X", "r", "x", default, "v", "d")

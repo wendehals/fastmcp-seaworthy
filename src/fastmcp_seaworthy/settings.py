@@ -77,7 +77,10 @@ class Setting:
         """The default as the README shows it."""
         if self.shown_default is not None:
             return self.shown_default
-        if self.default is None or self.default == ():
+        if self.default is None or (
+            isinstance(self.default, (str, tuple, list, set, frozenset, dict))
+            and not self.default
+        ):
             return "unset"
         if isinstance(self.default, bool):
             return f"`{str(self.default).lower()}`"
@@ -361,14 +364,28 @@ SETTINGS: tuple[Setting, ...] = (
 """Every environment variable this package reads, in README order."""
 
 
+def _cell(text: str) -> str:
+    """``text`` as one table cell: ``|`` escaped, line breaks as spaces."""
+    return " ".join(text.splitlines()).replace("|", "\\|")
+
+
 def markdown_table(settings: Iterable[Setting]) -> str:
-    """Render ``settings`` as the Markdown table the README shows."""
+    """Render ``settings`` as the Markdown table the README shows.
+
+    A ``|`` in a cell is escaped and a line break becomes a space, so text of a
+    downstream entry cannot split a row.
+    """
     rows = [
         "| Variable | Default | Valid values | Description |",
         "| --- | --- | --- | --- |",
     ]
     rows.extend(
-        f"| `{s.name}` | {s.default_text} | {s.valid} | {s.description} |"
+        "| "
+        + " | ".join(
+            _cell(cell)
+            for cell in (f"`{s.name}`", s.default_text, s.valid, s.description)
+        )
+        + " |"
         for s in settings
     )
     return "\n".join(rows) + "\n"
@@ -395,6 +412,10 @@ class _RecordingEnvironment(Mapping[str, str]):
 
     def __len__(self) -> int:
         return len(self._values)
+
+    def __bool__(self) -> bool:
+        # Truthy even when empty, so `environ or os.environ` keeps the recorder.
+        return True
 
 
 def reads(
