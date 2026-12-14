@@ -104,9 +104,11 @@ to `htmlcov/`.
 > `TEST_POSTGRES_REQUIRED=1`, which turns the skip into a failure.
 
 Besides the locked test run, CI runs the suite against the lowest versions the
-declared dependency floors admit (`run-test-lowest.yml`), and installs the built
-wheel without the lock every night to catch upstream releases that break it
-(`run-smoke.yml`).
+declared dependency floors admit (`run-test-lowest.yml`) and against the newest
+releases the constraints allow, on the lowest and the newest supported Python
+(`run-test-latest.yml`, on `main` and every night, so a FastMCP or MCP SDK
+release that breaks this package fails on the day it ships), and installs the built wheel without the lock every night to catch
+upstream releases that break the install (`run-smoke.yml`).
 
 ## Contributing Changes
 

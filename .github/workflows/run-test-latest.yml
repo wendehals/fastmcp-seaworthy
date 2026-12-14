@@ -1,0 +1,103 @@
+name: Run tests against latest dependencies
+
+# This package builds on FastMCP internals (OAuthProxy's stores, its refresh
+# rotation, _lifespan_manager), and pyproject.toml admits every FastMCP release
+# below 5. run-tests.yml tests the versions pinned in uv.lock, and
+# run-smoke.yml only imports the modules from an unlocked install. This job
+# upgrades every dependency to the newest release its constraints allow and
+# runs the whole test suite there, so a FastMCP or MCP SDK release that breaks
+# the behavior this package relies on fails here, on the night it ships,
+# instead of in a consumer's next install.
+
+env:
+  # Enable colored output
+  PY_COLORS: 1
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "uv.lock"
+      - "pyproject.toml"
+      - ".github/workflows/**"
+
+  # No pull_request trigger: an upstream release that breaks the suite would
+  # turn every open PR red, whatever it changes (test_the_sdk_knows_the_revision
+  # fails on purpose when the SDK ships a newer revision). Upstream drift is
+  # caught by the nightly run and on main; run it by hand on a branch with
+  # workflow_dispatch.
+
+  # Upstream releases break the newest versions without any commit here, so a
+  # push trigger alone would only notice at the next unrelated change.
+  schedule:
+    - cron: "30 5 * * *"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run_test_latest:
+    name: "Run tests against latest dependencies: Python ${{ matrix.python-version }} on ${{ matrix.os }}"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # The requires-python floor and the newest interpreter, which the
+        # newest releases target first: a release that breaks only on an older
+        # interpreter reaches consumers there on their next unlocked install.
+        python-version: ["3.11", "3.14"]
+      fail-fast: false
+    timeout-minutes: 10
+
+    # PostgreSQL for the store backend's tests. Service containers run on Linux
+    # runners only; an empty image skips the service, so the Windows jobs run
+    # without one and those tests skip there. On Linux TEST_POSTGRES_REQUIRED
+    # turns a skip into a failure, so a broken service cannot hide them.
+    services:
+      postgres:
+        image: ${{ matrix.os == 'ubuntu-latest' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+
+    env:
+      TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      TEST_POSTGRES_REQUIRED: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          # The lock is upgraded below, so a cache keyed on it would only ever
+          # hold the pinned versions
+          enable-cache: false
+          python-version: ${{ matrix.python-version }}
+
+      - name: Upgrade every dependency to its newest release
+        run: uv lock --upgrade
+
+      - name: Install dependencies
+        # --frozen installs the upgraded lock as is. Only the test group: the
+        # dev tools are pinned for the static checks, and a new release of one
+        # of them is not what this job is looking for.
+        run: uv sync --frozen --no-default-groups --group test
+
+      - name: Show resolved versions
+        run: uv tree --frozen --no-default-groups --group test --depth 1
+
+      - name: Run tests
+        # Same flags as the sync, so uv run neither re-resolves nor installs
+        # the dev group
+        run: uv run --frozen --no-default-groups --group test pytest

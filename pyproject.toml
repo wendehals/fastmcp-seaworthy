@@ -89,6 +89,10 @@ test = [
     "packaging>=22",
     # Imported by the tests only; it arrives with fastmcp anyway.
     "httpx2>=2.5.0",
+    # Imported by the tests only (mcp_types.version); it arrives with mcp
+    # anyway. The floor is the one mcp 2.0.0 pins, which already has
+    # LATEST_MODERN_VERSION.
+    "mcp-types>=2.0.0",
     # The DynamoDB store backend is tested against moto's server mode, bound to
     # 127.0.0.1 in-process, so the suite needs neither AWS nor Docker. Server
     # mode rather than moto's in-process patching: the store talks through
