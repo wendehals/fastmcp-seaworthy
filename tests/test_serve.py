@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 import pytest
+import sse_starlette.sse
 import uvicorn
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
@@ -887,6 +888,21 @@ async def _until_refused(url: str) -> None:
 TERMINATION_SIGNALS = [signal.SIGTERM, signal.SIGINT]
 
 
+@pytest.fixture
+def no_stale_stream_watcher():
+    """Forget the shutdown watcher sse-starlette believes to be running.
+
+    It keeps one per thread and starts none while it takes one to be
+    running. A watcher whose event loop was closed under it -- as an old
+    pytest-asyncio closes the loop of an earlier test, without cancelling its
+    tasks -- never says it stopped, and no stream on a later loop would hear
+    of a shutdown. A process that serves has one loop and never gets there.
+    """
+    state = getattr(sse_starlette.sse, "_thread_state", None)
+    if state is not None:
+        vars(state).pop("shutdown_state", None)
+
+
 class TestGracefulShutdown:
     """Driven by real signals and by a tool the test releases, never by time:
     a delay or drain period is either far longer than the test or the thing
@@ -996,6 +1012,7 @@ class TestGracefulShutdown:
 
         assert outcome == serve.ServeOutcome(signal=first, forced=True)
 
+    @pytest.mark.usefixtures("no_stale_stream_watcher")
     async def test_an_open_event_stream_does_not_hold_up_the_shutdown(self):
         """With sessions, a client keeps a GET stream open for as long as it
         is connected. It is ended once the listener closes, by sse-starlette,
@@ -1039,7 +1056,14 @@ class TestGracefulShutdown:
             shutdown = server.shutdown
 
             async def a_request_arrives_first(sockets=None):
-                late.append(await held.held_call(url))
+                # Until the tool runs, or the connection is dropped before.
+                call = asyncio.create_task(held.call(url, "hold"))
+                entered = asyncio.create_task(held.entered.wait())
+                await asyncio.wait(
+                    [call, entered], return_when=asyncio.FIRST_COMPLETED, timeout=30
+                )
+                entered.cancel()
+                late.append(call)
                 await shutdown(sockets)
 
             server.shutdown = a_request_arrives_first
