@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
+from ..settings import Violations
 from ._dynamodb import DynamoDBStoreFactory
 from ._factory import StoreFactory
 from ._postgres import PostgresStoreFactory
@@ -85,7 +86,8 @@ class OAuthStateSettings:
             instead.
 
     Raises:
-        ValueError: From construction, for a signing key shorter than
+        SettingsError: From construction, a ``ValueError`` naming every
+            violation: a signing key shorter than
             :data:`MIN_JWT_SIGNING_KEY_LENGTH`, or a store the server could not
             keep readable -- an unknown backend, an external backend without a
             signing key, DynamoDB without a table, or PostgreSQL without a
@@ -105,37 +107,41 @@ class OAuthStateSettings:
     store_postgres_auto_create: bool = False
 
     def __post_init__(self) -> None:
+        found = Violations()
         if (
             self.jwt_signing_key
             and len(self.jwt_signing_key) < MIN_JWT_SIGNING_KEY_LENGTH
         ):
             # The length only, never the key: this message reaches the log.
-            raise ValueError(
-                f"JWT_SIGNING_KEY must be at least {MIN_JWT_SIGNING_KEY_LENGTH} "
+            found.add(
+                "JWT_SIGNING_KEY",
+                f"must be at least {MIN_JWT_SIGNING_KEY_LENGTH} "
                 f"characters -- got {len(self.jwt_signing_key)}. Generate one "
-                'with: python -c "import secrets; print(secrets.token_urlsafe(32))"'
+                'with: python -c "import secrets; print(secrets.token_urlsafe(32))"',
             )
         if self.store_backend not in get_args(StoreBackend):
-            raise ValueError(
-                f"STORE_BACKEND must be one of {', '.join(get_args(StoreBackend))}"
-                f" -- got {self.store_backend!r}"
+            found.add(
+                "STORE_BACKEND",
+                f"must be one of {', '.join(get_args(StoreBackend))}",
+                str(self.store_backend),
             )
-        if self.store_backend == "file":
-            return
-        # The signing key is mandatory with any external backend because
-        # without it FastMCP derives the store's encryption key from the
-        # upstream client secret: the first rotation of that secret would
-        # silently turn a store shared by every replica into undecryptable data
-        # and sign every user out. Failing here surfaces that at the first
-        # deployment instead.
-        if not self.jwt_signing_key:
-            raise ValueError(
-                f"STORE_BACKEND={self.store_backend} requires JWT_SIGNING_KEY: "
-                "without it the store's encryption key is derived from the "
-                "upstream client secret, and rotating that secret would make the "
-                "stored state unreadable"
-            )
-        STORE_FACTORIES[self.store_backend].validate(self)
+        elif self.store_backend != "file":
+            # The signing key is mandatory with any external backend because
+            # without it FastMCP derives the store's encryption key from the
+            # upstream client secret: the first rotation of that secret would
+            # silently turn a store shared by every replica into undecryptable
+            # data and sign every user out. Failing here surfaces that at the
+            # first deployment instead.
+            if not self.jwt_signing_key:
+                found.add(
+                    "JWT_SIGNING_KEY",
+                    f"is required for STORE_BACKEND={self.store_backend}: "
+                    "without it the store's encryption key is derived from the "
+                    "upstream client secret, and rotating that secret would make "
+                    "the stored state unreadable",
+                )
+            STORE_FACTORIES[self.store_backend].validate(self, found)
+        found.raise_if_any()
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> OAuthStateSettings:
@@ -164,17 +170,21 @@ class OAuthStateSettings:
             environ: Where to read from. Defaults to ``os.environ``.
 
         Raises:
-            ValueError: For an unknown backend, an unparsable flag, or a
-                combination :class:`OAuthStateSettings` refuses.
+            SettingsError: A ``ValueError`` naming every violation, not only
+                the first: an unknown backend, an unparsable flag, and what
+                :class:`OAuthStateSettings` refuses.
         """
         env = os.environ if environ is None else environ
+        found = Violations()
         backend_settings: dict[str, Any] = {}
         for backend in STORE_FACTORIES.values():
-            backend_settings.update(backend.settings_from_env(env))
-        return cls(
-            jwt_signing_key=env.get("JWT_SIGNING_KEY") or None,
-            store_backend=cast("StoreBackend", env.get("STORE_BACKEND") or "file"),
-            **backend_settings,
+            backend_settings.update(backend.settings_from_env(env, found))
+        return found.finish(
+            lambda: cls(
+                jwt_signing_key=env.get("JWT_SIGNING_KEY") or None,
+                store_backend=cast("StoreBackend", env.get("STORE_BACKEND") or "file"),
+                **backend_settings,
+            )
         )
 
     def describe(self) -> str:

@@ -113,8 +113,9 @@ behavior.
   `TokenVerificationError` when the key set cannot be fetched, a `503` for it
   in the auth middleware, and discovery in `AzureProvider`. Not proposed yet
   as of 2026-12-14.
-- **One server lifespan shared by several HTTP apps.** `serve_http`
-  (`serve.py`) holds the private, reference-counted `server._lifespan_manager()`
+- **One server lifespan shared by several HTTP apps.** `serve_http` and
+  `running_app` (`serve.py`, through `_server_lifespan`, the only place that
+  does) hold the private, reference-counted `server._lifespan_manager()`
   open around the per-hostname apps, which `build_host_router` builds with
   `create_streamable_http_app` and a copy of `http_app`'s settings defaults.
   This is the reason `fastmcp` is capped below 5. FastMCP's maintainers accepted
@@ -122,7 +123,7 @@ behavior.
   `auth` keeps the server's provider and `None` means no auth
   (PrefectHQ/fastmcp#5648); PR #6447 implements it and was open as of
   2026-12-12. Once a release ships it: hold `server.lifespan_context()` in
-  `serve_http`, build each app with `server.http_app(auth=...)`, raise the
+  `_server_lifespan`, build each app with `server.http_app(auth=...)`, raise the
   floor to that release, reconsider the `<5` ceiling and its test in
   `test_dependency_constraints.py`, and drop the `_lifespan_manager`
   assertion in `run-smoke.yml`.

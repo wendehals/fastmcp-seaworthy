@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import re
 from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
 
@@ -23,7 +25,9 @@ from starlette.applications import Starlette
 from fastmcp_seaworthy import (
     ClientAllowlist,
     DynamicClientRegistration,
+    SettingsError,
     build_host_router,
+    shorten_client_id,
 )
 from fastmcp_seaworthy import _limits as limits_module
 
@@ -271,7 +275,9 @@ class TestApply:
         # Attacker-chosen text: logged as a hash and its host, never in full.
         assert UNLISTED not in caplog.text
         assert "client.example.net" in caplog.text
-        assert "sha256:" in caplog.text
+        # In the public shortened form, so other records can be matched to it.
+        assert shorten_client_id(UNLISTED) in caplog.text
+        assert shorten_client_id("https://claude.ai.attacker.example/c") in caplog.text
 
     async def test_listed_cimd_client_is_fetched(self):
         provider = ClientAllowlist(("https://claude.ai/",)).apply(make_provider())
@@ -628,14 +634,36 @@ class TestAllowlistAndRegistrationCombinations:
                 await provider.register_client(dcr_client("dcr-client"))
 
     def test_allowlist_with_dcr_true_is_a_startup_error(self):
-        with pytest.raises(ValueError, match="DCR_ENABLED=true cannot be combined"):
+        with pytest.raises(
+            ValueError,
+            match="DCR_ENABLED must not be true together with ALLOWED_CLIENT_IDS",
+        ):
             ClientAllowlist((CLAUDE,), registration=policy(enabled=True))
 
     def test_allowlist_with_dcr_true_from_env_is_a_startup_error(self):
-        with pytest.raises(ValueError, match="DCR_ENABLED=true cannot be combined"):
+        with pytest.raises(
+            ValueError,
+            match="DCR_ENABLED must not be true together with ALLOWED_CLIENT_IDS",
+        ):
             ClientAllowlist.from_env(
                 {"ALLOWED_CLIENT_IDS": CLAUDE, "DCR_ENABLED": "true"}
             )
+
+    def test_the_conflict_is_reported_next_to_another_refused_dcr_value(self):
+        with pytest.raises(SettingsError) as refused:
+            ClientAllowlist.from_env(
+                {
+                    "ALLOWED_CLIENT_IDS": CLAUDE,
+                    "DCR_ENABLED": "true",
+                    "DCR_MAX_REGISTRATIONS": "many",
+                }
+            )
+
+        assert [violation.name for violation in refused.value.violations] == [
+            "DCR_ENABLED",
+            "DCR_MAX_REGISTRATIONS",
+        ]
+        assert "together with ALLOWED_CLIENT_IDS" in str(refused.value)
 
     @pytest.mark.parametrize(
         ("allowlist", "expected"),
@@ -932,3 +960,60 @@ class TestUnusedRegistrationExpiry:
         _, ttl = await store.ttl(key="dcr-client", collection=CLIENTS_COLLECTION)
         assert ttl is not None
         assert ttl <= 600
+
+
+class TestShortenClientId:
+    """The shortened form is public API: other packages name clients with it."""
+
+    FORM = re.compile(r"sha256:[0-9a-f]{16}")
+
+    @pytest.mark.parametrize(
+        "client_id",
+        [
+            "",
+            "my-client",
+            "http://client.example.com/metadata",
+            "https://",
+            "https://b\u00fccher.example/metadata",
+            "https://under_score.example.com/metadata",
+            "https://[::1/metadata",
+            "line one\nline two\r\x00\x1b[31m",
+            # A short ID: Windows cannot hold a test ID this long in the
+            # environment variable pytest names the running test in.
+            pytest.param("x" * 100_000, id="very-long"),
+        ],
+    )
+    def test_only_the_hash_without_a_usable_https_host(self, client_id: str):
+        assert self.FORM.fullmatch(shorten_client_id(client_id))
+
+    def test_the_hash_is_the_start_of_the_sha256_of_the_utf8_client_id(self):
+        expected = hashlib.sha256(b"my-client").hexdigest()[:16]
+        assert shorten_client_id("my-client") == f"sha256:{expected}"
+
+    @pytest.mark.parametrize(
+        ("client_id", "host"),
+        [
+            ("https://claude.ai/oauth/mcp-oauth-client-metadata", "claude.ai"),
+            ("HTTPS://Client.Example.COM:8443/metadata", "client.example.com"),
+            ("https://xn--bcher-kva.example/metadata", "xn--bcher-kva.example"),
+        ],
+    )
+    def test_an_https_client_id_also_names_its_host(self, client_id: str, host: str):
+        shortened = shorten_client_id(client_id)
+        hashed, separator, rest = shortened.partition(" under ")
+        assert self.FORM.fullmatch(hashed)
+        assert separator
+        assert rest == f"https://{host}/"
+
+    def test_different_client_ids_are_told_apart(self):
+        assert shorten_client_id("a") != shorten_client_id("b")
+        assert shorten_client_id("a") == shorten_client_id("a")
+
+    def test_the_result_is_one_printable_line(self):
+        shortened = shorten_client_id("https://client.example.com/\nforged line")
+        assert shortened.isprintable()
+
+    def test_it_is_exported_from_the_package(self):
+        import fastmcp_seaworthy
+
+        assert fastmcp_seaworthy.shorten_client_id is shorten_client_id

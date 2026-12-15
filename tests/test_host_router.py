@@ -323,3 +323,437 @@ async def test_failing_child_startup_reports_failure_and_unwinds():
 
     assert driver.sent[-1]["type"] == "lifespan.startup.failed"
     assert healthy.events == ["startup", "shutdown"]
+
+
+# ---------------------------------------------------------------------------
+# Trusted proxies
+# ---------------------------------------------------------------------------
+
+PROXY = "10.0.0.7"
+
+
+def proxied_scope(client, *, host_header="10.0.0.7", **forwarded):
+    """A request as a proxy at ``client`` hands it on, ``forwarded`` being its
+    ``X-Forwarded-*`` headers by the part after the prefix."""
+    headers = [(b"host", host_header.encode("latin-1")), (b"accept", b"*/*")]
+    for name, values in forwarded.items():
+        for value in [values] if isinstance(values, str) else values:
+            headers.append((f"x-forwarded-{name}".encode(), value.encode("latin-1")))
+    return {
+        "type": "http",
+        "scheme": "http",
+        "client": (client, 40000) if client else None,
+        "headers": headers,
+    }
+
+
+def two_hosts(**kwargs):
+    primary, alias = FakeApp("primary"), FakeApp("alias")
+    router = HostRouter(
+        {"https://mcp.example.io": primary, "https://mcp.example.com": alias},
+        canonical_base_url="https://mcp.example.io",
+        **kwargs,
+    )
+    return router, primary, alias
+
+
+def header(scope, name):
+    return [value for key, value in scope["headers"] if key == name]
+
+
+async def test_a_trusted_proxys_forwarded_host_selects_the_identity():
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope(
+        PROXY, host="mcp.example.com", proto="https", **{"for": "203.0.113.5"}
+    )
+
+    await router(scope, noop_receive, noop_send)
+
+    assert primary.calls == []
+    (seen,) = alias.calls
+    # The child, and FastMCP's guard in it, sees the hostname the client used.
+    assert header(seen, b"host") == [b"mcp.example.com"]
+    # X-Forwarded-For and -Proto are applied as uvicorn would apply them.
+    assert seen["client"][0] == "203.0.113.5"
+    assert seen["scheme"] == "https"
+
+
+async def test_the_forwarded_host_replaces_a_host_the_proxy_rewrote():
+    """An ingress that forwards to the pod IP sends that as ``Host``."""
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope(PROXY)
+    scope["headers"] = [
+        (b"host", b"10.0.0.9:8080"),
+        (b"x-forwarded-host", b"mcp.example.com"),
+    ]
+
+    await router(scope, noop_receive, noop_send)
+
+    assert primary.calls == []
+    assert header(alias.calls[0], b"host") == [b"mcp.example.com"]
+
+
+async def test_an_untrusted_peers_forwarded_headers_are_not_acted_on():
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope("198.51.100.9", proto="https", **{"for": "203.0.113.5"})
+    scope["headers"].append((b"x-forwarded-host", b"mcp.example.com"))
+
+    await router(scope, noop_receive, noop_send)
+
+    assert alias.calls == []
+    (seen,) = primary.calls
+    assert header(seen, b"host") == [b"10.0.0.7"]
+    assert seen["client"][0] == "198.51.100.9"
+    assert seen["scheme"] == "http"
+    # Kept for the child to log, but nothing acted on them.
+    assert header(seen, b"x-forwarded-host") == [b"mcp.example.com"]
+
+
+@pytest.mark.parametrize(
+    "forwarded",
+    [
+        ["evil.example, mcp.example.com"],
+        ["evil.example", "mcp.example.com"],
+        ["mcp.example.io,evil.example , mcp.example.com"],
+    ],
+)
+async def test_the_last_forwarded_host_counts(forwarded):
+    """Each proxy appends, so the last entry is the trusted proxy's own; the
+    ones before it are what the client sent that proxy."""
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope(PROXY)
+    scope["headers"] += [(b"x-forwarded-host", value.encode()) for value in forwarded]
+
+    await router(scope, noop_receive, noop_send)
+
+    assert primary.calls == []
+    assert header(alias.calls[0], b"host") == [b"mcp.example.com"]
+
+
+async def test_the_forwarded_host_is_matched_without_case_and_port():
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope(PROXY)
+    scope["headers"].append((b"x-forwarded-host", b"MCP.Example.com:8443"))
+
+    await router(scope, noop_receive, noop_send)
+
+    assert primary.calls == []
+    # Handed on as received, port included, for the guard to judge.
+    assert header(alias.calls[0], b"host") == [b"MCP.Example.com:8443"]
+
+
+async def test_an_unknown_forwarded_host_gets_the_canonical_identity():
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope(
+        PROXY, host_header="mcp.example.com", host="other.example.net"
+    )
+
+    await router(scope, noop_receive, noop_send)
+
+    assert alias.calls == []
+    assert header(primary.calls[0], b"host") == [b"other.example.net"]
+
+
+@pytest.mark.parametrize("forwarded", [b"", b"mcp.example.com, "])
+async def test_an_empty_forwarded_host_leaves_the_host_header_in_charge(forwarded):
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope(PROXY, host_header="mcp.example.io", **{"for": "203.0.113.5"})
+    scope["headers"].append((b"x-forwarded-host", forwarded))
+
+    await router(scope, noop_receive, noop_send)
+
+    assert alias.calls == []
+    (seen,) = primary.calls
+    assert header(seen, b"host") == [b"mcp.example.io"]
+    assert seen["client"][0] == "203.0.113.5"
+
+
+@pytest.mark.parametrize(
+    ("trusted", "peer", "is_trusted"),
+    [
+        (["10.0.0.0/8"], "10.20.30.40", True),
+        (["10.0.0.0/8"], "11.0.0.1", False),
+        (["fd00::/8"], "fd12:3456::1", True),
+        (["fd00::/8"], "2001:db8::1", False),
+        (["fd00::/8", "10.0.0.7"], "10.0.0.7", True),
+        ("10.0.0.7, fd00::/8", "fd00::1", True),
+        (["10.0.0.0/8"], "::ffff:10.20.30.40", True),
+        (["10.0.0.0/8"], "::ffff:11.0.0.1", False),
+        (["::ffff:10.0.0.0/104"], "::ffff:10.20.30.40", False),
+        ("*", "203.0.113.5", True),
+        (["*"], None, True),
+        (["10.0.0.7"], None, False),
+        (["10.0.0.7"], "not-an-address", False),
+        ([], "10.0.0.7", False),
+        ("", "10.0.0.7", False),
+    ],
+)
+async def test_which_peers_are_trusted(trusted, peer, is_trusted):
+    router, primary, alias = two_hosts(trusted_proxies=trusted)
+    scope = proxied_scope(peer)
+    scope["headers"].append((b"x-forwarded-host", b"mcp.example.com"))
+
+    await router(scope, noop_receive, noop_send)
+
+    assert bool(alias.calls) is is_trusted
+    assert bool(primary.calls) is not is_trusted
+
+
+async def test_an_ipv4_mapped_proxy_has_its_forwarded_address_applied():
+    """A dual-stack listener reports an IPv4 proxy as ``::ffff:a.b.c.d``;
+    uvicorn's middleware, which applies the address, compares spellings."""
+    router, _, alias = two_hosts(trusted_proxies=["10.0.0.0/8"])
+    scope = proxied_scope("::ffff:10.0.0.7", host="mcp.example.com", proto="https")
+    scope["headers"].append((b"x-forwarded-for", b"203.0.113.5"))
+
+    await router(scope, noop_receive, noop_send)
+
+    (seen,) = alias.calls
+    assert seen["client"][0] == "203.0.113.5"
+    assert seen["scheme"] == "https"
+    assert scope["client"][0] == "::ffff:10.0.0.7"
+
+
+async def test_a_scope_without_a_client_is_untrusted():
+    """Some test transports report no peer at all."""
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope(PROXY)
+    del scope["client"]
+    scope["headers"].append((b"x-forwarded-host", b"mcp.example.com"))
+
+    await router(scope, noop_receive, noop_send)
+
+    assert alias.calls == []
+    assert len(primary.calls) == 1
+
+
+async def test_websocket_scopes_get_the_same_handling():
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope(PROXY, proto="https")
+    scope["type"] = "websocket"
+    scope["scheme"] = "ws"
+    scope["headers"].append((b"x-forwarded-host", b"mcp.example.com"))
+
+    await router(scope, noop_receive, noop_send)
+
+    assert primary.calls == []
+    (seen,) = alias.calls
+    assert header(seen, b"host") == [b"mcp.example.com"]
+    assert seen["scheme"] == "wss"
+
+
+async def test_the_callers_scope_is_left_as_it_was():
+    """A layer around the router keeps the scope it passed in: its log names
+    the peer and the Host that really arrived."""
+    router, _, alias = two_hosts(trusted_proxies=[PROXY])
+    scope = proxied_scope(PROXY, proto="https", **{"for": "203.0.113.5"})
+    scope["headers"].append((b"x-forwarded-host", b"mcp.example.com"))
+    before = {**scope, "headers": list(scope["headers"])}
+
+    await router(scope, noop_receive, noop_send)
+
+    assert scope == before
+    assert alias.calls[0] is not scope
+
+
+async def test_without_trusted_proxies_no_forwarded_header_is_acted_on():
+    router, primary, alias = two_hosts()
+    scope = proxied_scope(PROXY, proto="https", **{"for": "203.0.113.5"})
+    scope["headers"].append((b"x-forwarded-host", b"mcp.example.com"))
+
+    await router(scope, noop_receive, noop_send)
+
+    assert alias.calls == []
+    # The very scope, untouched: nothing between the router and the child.
+    assert primary.calls[0] is scope
+    assert scope["client"][0] == PROXY
+
+
+@pytest.mark.parametrize(
+    "entry", ["proxy.example.com", "10.0.0.300", "10.0.0.7/8", "unix:/run/proxy.sock"]
+)
+def test_a_trusted_proxy_must_be_an_address_a_network_or_a_star(entry):
+    """Stricter than uvicorn, which takes any literal: a typo in an address
+    would otherwise be a proxy that silently never matches."""
+    with pytest.raises(ValueError, match="trusted_proxies entry"):
+        two_hosts(trusted_proxies=[entry])
+
+
+async def test_lifespan_is_unchanged_by_trusted_proxies():
+    router, primary, alias = two_hosts(trusted_proxies=[PROXY])
+    messages = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+    sent = []
+
+    async def receive():
+        return next(messages)
+
+    async def send(message):
+        sent.append(message["type"])
+
+    await router({"type": "lifespan"}, receive, send)
+
+    assert sent == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
+    assert primary.events == alias.events == ["startup", "shutdown"]
+
+
+# ---------------------------------------------------------------------------
+# Strict hosts
+# ---------------------------------------------------------------------------
+
+
+async def refused_by(router, scope):
+    """The response the router itself sends for ``scope``."""
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await router(scope, noop_receive, send)
+    return sent
+
+
+@pytest.mark.parametrize(
+    ("host", "served_by"),
+    [("mcp.example.io", "primary"), ("MCP.Example.com:443", "alias")],
+)
+async def test_strict_hosts_serve_the_configured_hostnames(host, served_by):
+    router, primary, alias = two_hosts(strict_hosts=True)
+
+    await router(http_scope(host), noop_receive, noop_send)
+
+    assert [app.name for app in (primary, alias) if app.calls] == [served_by]
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "other.example.net",
+        "localhost:8000",
+        "127.0.0.1",
+        "[::1]",
+        "10.0.0.9:8080",
+        None,
+        "",
+    ],
+)
+async def test_strict_hosts_refuse_any_other_host_and_none(host):
+    """Also the loopback names and the server's own address, which FastMCP's
+    guard admits whatever its allowed_hosts say."""
+    router, primary, alias = two_hosts(strict_hosts=True)
+    scope = http_scope(host)
+    scope["server"] = ("10.0.0.9", 8080)
+
+    start, body = await refused_by(router, scope)
+
+    assert primary.calls == alias.calls == []
+    assert start["type"] == "http.response.start"
+    assert start["status"] == 421
+    assert dict(start["headers"])[b"content-type"] == b"text/plain; charset=utf-8"
+    assert body == {"type": "http.response.body", "body": b"Misdirected Request"}
+
+
+async def test_the_refusal_does_not_repeat_the_host_asked_for():
+    router, _, _ = two_hosts(strict_hosts=True)
+
+    start, body = await refused_by(router, http_scope("attacker.example"))
+
+    assert b"attacker" not in body["body"]
+    assert not any(b"attacker" in value for _, value in start["headers"])
+
+
+async def test_the_refusal_is_logged_at_debug_level_only(caplog):
+    router, _, _ = two_hosts(strict_hosts=True)
+
+    with caplog.at_level("DEBUG", logger="fastmcp_seaworthy.host_router"):
+        await refused_by(router, http_scope("other.example.net"))
+
+    assert [record.levelname for record in caplog.records] == ["DEBUG"]
+
+
+async def test_strict_hosts_judge_the_forwarded_host_of_a_trusted_proxy():
+    router, primary, alias = two_hosts(strict_hosts=True, trusted_proxies=[PROXY])
+
+    # Host is the pod IP, unknown; the forwarded host is configured.
+    await router(proxied_scope(PROXY, host="mcp.example.com"), noop_receive, noop_send)
+    assert primary.calls == []
+    assert len(alias.calls) == 1
+
+    # A configured Host does not help a forwarded host that is not.
+    start, _ = await refused_by(
+        router,
+        proxied_scope(PROXY, host_header="mcp.example.com", host="other.example.net"),
+    )
+    assert start["status"] == 421
+    assert len(alias.calls) == 1
+
+
+async def test_strict_hosts_ignore_the_forwarded_host_of_an_untrusted_peer():
+    router, primary, alias = two_hosts(strict_hosts=True, trusted_proxies=[PROXY])
+
+    start, _ = await refused_by(
+        router, proxied_scope("198.51.100.9", host="mcp.example.com")
+    )
+
+    assert start["status"] == 421
+    assert primary.calls == alias.calls == []
+
+
+async def test_a_strict_router_denies_a_websocket_handshake_with_421():
+    router, primary, _ = two_hosts(strict_hosts=True)
+    scope = http_scope("other.example.net")
+    scope["type"] = "websocket"
+    scope["extensions"] = {"websocket.http.response": {}}
+
+    start, body = await refused_by(router, scope)
+
+    assert primary.calls == []
+    assert (start["type"], start["status"]) == ("websocket.http.response.start", 421)
+    assert body["type"] == "websocket.http.response.body"
+
+
+async def test_a_strict_router_closes_a_websocket_it_cannot_answer():
+    router, primary, _ = two_hosts(strict_hosts=True)
+    scope = http_scope("other.example.net")
+    scope["type"] = "websocket"
+
+    assert await refused_by(router, scope) == [
+        {"type": "websocket.close", "code": 1008}
+    ]
+    assert primary.calls == []
+
+
+async def test_a_local_base_url_makes_localhost_a_configured_host():
+    app = FakeApp("local")
+    router = HostRouter(
+        {"http://localhost:8000": app},
+        canonical_base_url="http://localhost:8000",
+        strict_hosts=True,
+    )
+
+    await router(http_scope("localhost:8000"), noop_receive, noop_send)
+
+    assert len(app.calls) == 1
+
+
+async def test_strict_hosts_leave_lifespan_alone():
+    router, primary, alias = two_hosts(strict_hosts=True)
+    messages = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+
+    async def receive():
+        return next(messages)
+
+    assert [m["type"] for m in await _lifespan_messages(router, receive)] == [
+        "lifespan.startup.complete",
+        "lifespan.shutdown.complete",
+    ]
+    assert primary.events == alias.events == ["startup", "shutdown"]
+
+
+async def _lifespan_messages(router, receive):
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await router({"type": "lifespan"}, receive, send)
+    return sent

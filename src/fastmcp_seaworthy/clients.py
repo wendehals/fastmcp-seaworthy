@@ -62,6 +62,7 @@ from ._limits import (
     source_key,
     too_many,
 )
+from .settings import SettingsError, Violations
 
 if TYPE_CHECKING:
     from key_value.aio.protocols import AsyncKeyValue
@@ -85,60 +86,84 @@ _DAY = 24 * 60 * 60
 _HOSTNAME = re.compile(r"[a-z0-9.-]{1,253}")
 
 
-def _redact(client_id: str) -> str:
-    """Name a refused ``client_id`` in the log without writing it out in full.
+def shorten_client_id(client_id: str) -> str:
+    """Name a ``client_id`` in a log or a record without writing it out in full.
 
-    Anyone can send any ``client_id``, so a refused one is attacker-chosen
-    text: logging it verbatim would let it flood or forge log lines. The hash
-    still tells repeated attempts apart and matches a value an operator
-    already has; for an ``https://`` URL the host says which publisher it
-    claims to be.
+    The result is ``sha256:`` followed by the first 16 hex digits, lower-case,
+    of the SHA-256 of the UTF-8 encoded ``client_id``. For a ``client_id``
+    that starts with ``https://`` (in any case) and whose host consists of
+    ASCII letters, digits, ``.`` and ``-`` only, `` under https://<host>/``
+    follows, with the host in lower case and without port::
+
+        sha256:0123456789abcdef
+        sha256:0123456789abcdef under https://claude.ai/
+
+    This is the form :class:`ClientAllowlist` logs a refused client in. A
+    server that writes records of its own about OAuth clients, such as an
+    access log, should name them with this function, so an operator can match
+    its lines with this library's. The format is part of the public API:
+    changing it is a breaking change.
+
+    Why not the ``client_id`` itself: anyone can send any ``client_id``, so it
+    is attacker-chosen text, and writing it out verbatim would let it flood or
+    forge log lines. The hash still tells repeated attempts apart and matches
+    a value an operator already has; for an ``https://`` URL the host says
+    which publisher the client claims to be.
     """
-    redacted = f"sha256:{digest(client_id, 16)}"
+    shortened = f"sha256:{digest(client_id, 16)}"
     if client_id[:8].lower() == "https://":
-        host = urlsplit(client_id).hostname
+        try:
+            host = urlsplit(client_id).hostname
+        except ValueError:  # e.g. an unbalanced IPv6 bracket
+            host = None
         if host and _HOSTNAME.fullmatch(host):
-            redacted += f" under https://{host}/"
-    return redacted
+            shortened += f" under https://{host}/"
+    return shortened
 
 
 def _check_entry(position: int, entry: str) -> None:
     """Refuse an entry that cannot mean what it looks like it means.
 
-    The message names the entry's position and the setting, never the entry
+    The violation names the entry's position and the setting, never the entry
     itself, like every other settings error in this library.
     """
-    where = f"ALLOWED_CLIENT_IDS entry {position}"
+
+    def refused(what: str) -> SettingsError:
+        return SettingsError.of("ALLOWED_CLIENT_IDS", f"entry {position} {what}")
+
     if not entry or _SEPARATORS.search(entry):
-        raise ValueError(f"{where} is empty or contains a comma or whitespace")
+        raise refused("is empty or contains a comma or whitespace")
     if "*" in entry:
         # A glob such as https://claude.ai* would also match
         # https://claude.ai.attacker.example/ -- a host anyone can register.
-        raise ValueError(
-            f"{where} contains '*': wildcards are not supported. To allow every "
+        raise refused(
+            "contains '*': wildcards are not supported. To allow every "
             "client a publisher serves under a path, end an https:// URL with '/'"
         )
     scheme = entry.split(":", 1)[0].lower()
     if scheme == "http":
-        raise ValueError(
-            f"{where} is an http:// URL: a client ID metadata document is only "
+        raise refused(
+            "is an http:// URL: a client ID metadata document is only "
             "ever served over https://, so it could never match"
         )
     if scheme != "https":
         return  # An opaque client_id, matched exactly.
-    parts = urlsplit(entry)
+    try:
+        parts = urlsplit(entry)
+    except ValueError:  # e.g. an unbalanced IPv6 bracket
+        raise refused("is an https:// URL without a plain host") from None
     if not parts.hostname or "@" in parts.netloc:
-        raise ValueError(f"{where} is an https:// URL without a plain host")
+        raise refused("is an https:// URL without a plain host")
     if parts.query or parts.fragment or entry.endswith(("?", "#")):
-        raise ValueError(f"{where} is an https:// URL with a query or fragment")
+        raise refused("is an https:// URL with a query or fragment")
     if not parts.path:
-        raise ValueError(
-            f"{where} is an https:// URL without a path, which no client ID "
+        raise refused(
+            "is an https:// URL without a path, which no client ID "
             "metadata document has. End it with '/' to allow every client under "
             "that host"
         )
     if _has_dot_segment(parts.path):
-        raise ValueError(f"{where} contains a '.' or '..' path segment")
+        raise refused("contains a '.' or '..' path segment")
 
 
 def _has_dot_segment(path: str) -> bool:
@@ -163,7 +188,7 @@ def _parse_mode(raw: str | None) -> bool | None:
     value = (raw or "auto").strip().lower()
     modes = {"auto": None, "true": True, "false": False}
     if value not in modes:
-        raise ValueError(f"DCR_ENABLED must be auto, true or false -- got {raw!r}")
+        raise SettingsError.of("DCR_ENABLED", "must be auto, true or false", raw)
     return modes[value]
 
 
@@ -174,8 +199,8 @@ def _parse_count(env: Mapping[str, str], name: str, default: int) -> int:
     try:
         return int(raw.strip())
     except ValueError:
-        raise ValueError(
-            f"{name} must be a whole number of 0 or more -- got {raw!r}"
+        raise SettingsError.of(
+            name, "must be a whole number of 0 or more", raw
         ) from None
 
 
@@ -229,8 +254,8 @@ class DynamicClientRegistration:
     registrations in flight; it bounds abuse, it does not count exactly.
 
     Raises:
-        ValueError: From construction, for a negative count or a window that
-            is not positive.
+        SettingsError: From construction, a ``ValueError`` naming every
+            negative count and a window that is not positive.
     """
 
     enabled: bool | None = None
@@ -240,8 +265,9 @@ class DynamicClientRegistration:
     unused_registration_ttl_seconds: int = 30 * _DAY
 
     def __post_init__(self) -> None:
+        found = Violations()
         if self.enabled not in (None, True, False):
-            raise ValueError("DCR_ENABLED must be auto, true or false")
+            found.add("DCR_ENABLED", "must be auto, true or false")
         for name, value in (
             ("DCR_MAX_REGISTRATIONS_PER_IP", self.max_registrations_per_ip),
             ("DCR_MAX_REGISTRATIONS", self.max_registrations),
@@ -251,10 +277,15 @@ class DynamicClientRegistration:
             ),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValueError(f"{name} must be a whole number of 0 or more")
+                found.add(name, "must be a whole number of 0 or more", repr(value))
         window = self.quota_window_seconds
         if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
-            raise ValueError("DCR_QUOTA_WINDOW_SECONDS must be a positive whole number")
+            found.add(
+                "DCR_QUOTA_WINDOW_SECONDS",
+                "must be a positive whole number",
+                repr(window),
+            )
+        found.raise_if_any()
 
     @classmethod
     def from_env(
@@ -280,27 +311,28 @@ class DynamicClientRegistration:
             environ: Where to read from. Defaults to ``os.environ``.
 
         Raises:
-            ValueError: For a value :class:`DynamicClientRegistration` refuses.
+            SettingsError: A ``ValueError`` naming every value
+                :class:`DynamicClientRegistration` refuses, not only the first.
         """
         env = os.environ if environ is None else environ
-        defaults = cls()
-        return cls(
-            enabled=_parse_mode(env.get("DCR_ENABLED")),
-            max_registrations_per_ip=_parse_count(
-                env, "DCR_MAX_REGISTRATIONS_PER_IP", defaults.max_registrations_per_ip
-            ),
-            max_registrations=_parse_count(
-                env, "DCR_MAX_REGISTRATIONS", defaults.max_registrations
-            ),
-            quota_window_seconds=_parse_count(
-                env, "DCR_QUOTA_WINDOW_SECONDS", defaults.quota_window_seconds
-            ),
-            unused_registration_ttl_seconds=_parse_count(
-                env,
+        found = Violations()
+        # A value that cannot be parsed leaves the default in place, so the
+        # other values are still checked.
+        values: dict[str, Any] = {}
+        with found.collect():
+            values["enabled"] = _parse_mode(env.get("DCR_ENABLED"))
+        for attribute, variable in (
+            ("max_registrations_per_ip", "DCR_MAX_REGISTRATIONS_PER_IP"),
+            ("max_registrations", "DCR_MAX_REGISTRATIONS"),
+            ("quota_window_seconds", "DCR_QUOTA_WINDOW_SECONDS"),
+            (
+                "unused_registration_ttl_seconds",
                 "DCR_UNUSED_REGISTRATION_TTL_SECONDS",
-                defaults.unused_registration_ttl_seconds,
             ),
-        )
+        ):
+            with found.collect():
+                values[attribute] = _parse_count(env, variable, getattr(cls, attribute))
+        return found.finish(lambda: cls(**values))
 
     @property
     def has_quota(self) -> bool:
@@ -433,7 +465,8 @@ class ClientAllowlist:
             it is on exactly when ``client_ids`` is empty.
 
     Raises:
-        ValueError: From construction, for an entry with a wildcard, an
+        SettingsError: From construction, a ``ValueError`` naming every
+            violation: an entry with a wildcard, an
             ``http://`` URL, or an ``https://`` URL without a path or with a
             query, fragment, credentials or dot segment; for redirect URIs
             without any client ID; or for ``client_ids`` together with
@@ -453,27 +486,32 @@ class ClientAllowlist:
             "upstream_client_redirect_uris",
             tuple(self.upstream_client_redirect_uris),
         )
+        found = Violations()
         for position, entry in enumerate(self.client_ids, start=1):
-            _check_entry(position, entry)
+            with found.collect():
+                _check_entry(position, entry)
         for position, entry in enumerate(self.upstream_client_redirect_uris, 1):
             if not entry or _SEPARATORS.search(entry):
-                raise ValueError(
-                    f"ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS entry {position} is "
-                    "empty or contains a comma or whitespace"
+                found.add(
+                    "ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS",
+                    f"entry {position} is empty or contains a comma or whitespace",
                 )
         if self.upstream_client_redirect_uris and not self.client_ids:
-            raise ValueError(
-                "ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS has no effect without "
-                "ALLOWED_CLIENT_IDS listing the upstream client_id"
+            found.add(
+                "ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS",
+                "has no effect without ALLOWED_CLIENT_IDS listing the upstream "
+                "client_id",
             )
         if self.client_ids and self.registration.enabled is True:
-            raise ValueError(
-                "DCR_ENABLED=true cannot be combined with ALLOWED_CLIENT_IDS: a "
+            found.add(
+                "DCR_ENABLED",
+                "must not be true together with ALLOWED_CLIENT_IDS: a "
                 "client_id from dynamic client registration is random, so it can "
                 "never be on the allowlist. Unset DCR_ENABLED (or set it to auto "
                 "or false) to keep the allowlist, or unset ALLOWED_CLIENT_IDS to "
-                "offer registration"
+                "offer registration",
             )
+        found.raise_if_any()
 
     @property
     def enabled(self) -> bool:
@@ -507,17 +545,31 @@ class ClientAllowlist:
             environ: Where to read from. Defaults to ``os.environ``.
 
         Raises:
-            ValueError: For an entry :class:`ClientAllowlist` refuses, a
-                ``DCR_*`` value :class:`DynamicClientRegistration` refuses, or
+            SettingsError: A ``ValueError`` naming every entry
+                :class:`ClientAllowlist` refuses, every ``DCR_*`` value
+                :class:`DynamicClientRegistration` refuses, and
                 ``DCR_ENABLED=true`` together with ``ALLOWED_CLIENT_IDS``.
         """
         env = os.environ if environ is None else environ
-        return cls(
-            client_ids=_split(env.get("ALLOWED_CLIENT_IDS")),
-            upstream_client_redirect_uris=_split(
-                env.get("ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS")
-            ),
-            registration=DynamicClientRegistration.from_env(env),
+        found = Violations()
+        # Refused DCR_* values leave the default limits in place, so the
+        # entries are still checked -- with DCR_ENABLED as it was set, or its
+        # conflict with ALLOWED_CLIENT_IDS would go unreported.
+        try:
+            enabled = _parse_mode(env.get("DCR_ENABLED"))
+        except SettingsError:
+            enabled = None
+        registration = DynamicClientRegistration(enabled=enabled)
+        with found.collect():
+            registration = DynamicClientRegistration.from_env(env)
+        return found.finish(
+            lambda: cls(
+                client_ids=_split(env.get("ALLOWED_CLIENT_IDS")),
+                upstream_client_redirect_uris=_split(
+                    env.get("ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS")
+                ),
+                registration=registration,
+            )
         )
 
     def allows(self, client_id: str) -> bool:
@@ -671,7 +723,7 @@ class ClientAllowlist:
             if not self.allows(client_id):
                 logger.warning(
                     "Refused OAuth client %s: not allowed by ALLOWED_CLIENT_IDS",
-                    _redact(client_id),
+                    shorten_client_id(client_id),
                 )
                 return None
             client = await lookup(client_id)
@@ -679,7 +731,7 @@ class ClientAllowlist:
                 logger.warning(
                     "Refused OAuth client %s: registered through dynamic client "
                     "registration, which DCR_ENABLED=false turns off",
-                    _redact(client_id),
+                    shorten_client_id(client_id),
                 )
                 return None
             if (
@@ -774,7 +826,7 @@ class ClientAllowlist:
                 # the client them. The registration then expires as unused.
                 logger.warning(
                     "Could not keep the registration of OAuth client %s",
-                    _redact(client_id),
+                    shorten_client_id(client_id),
                     exc_info=True,
                 )
 

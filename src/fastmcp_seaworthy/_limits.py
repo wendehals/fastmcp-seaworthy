@@ -79,7 +79,8 @@ def proxy_hint(scope: Scope) -> str:
         return ""
     return (
         "; the source is a private address, probably a reverse proxy: unless "
-        "the server trusts its X-Forwarded-For (FORWARDED_ALLOW_IPS), every "
+        "the server trusts its X-Forwarded-For (trusted_proxies, or uvicorn's "
+        "FORWARDED_ALLOW_IPS), every "
         "client behind it shares this limit"
     )
 

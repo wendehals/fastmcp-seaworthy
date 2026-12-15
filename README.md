@@ -32,7 +32,11 @@ server that uses it.
   - [PostgreSQL table](#postgresql-table)
 - [API Reference](#api-reference)
   - [`serve_http`](#serve_http)
+  - [`build_app`](#build_app)
+  - [`running_app`](#running_app)
+  - [`ServeOutcome`](#serveoutcome)
   - [`build_host_router`](#build_host_router)
+  - [`ServingSettings`](#servingsettings)
   - [`OAuthStateSettings`](#oauthstatesettings)
   - [`build_client_storage`](#build_client_storage)
   - [`ClientStorage`](#clientstorage)
@@ -105,7 +109,7 @@ import os
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.aws import AWSCognitoProvider
-from fastmcp_seaworthy import serve_http, split_base_urls
+from fastmcp_seaworthy import ServingSettings, serve_http
 
 # No auth= here: it is supplied per hostname below.
 mcp = FastMCP(name="my-server")
@@ -121,22 +125,168 @@ def auth_for(base_url: str) -> AWSCognitoProvider:
     )
 
 
+# BASE_URLS, e.g. "https://mcp.example.io,https://mcp.example.com"
+serving = ServingSettings.from_env()
+
 asyncio.run(
     serve_http(
         mcp,
-        # e.g. "https://mcp.example.io,https://mcp.example.com"
-        split_base_urls(os.environ["BASE_URLS"]),
+        serving.base_urls or ["http://localhost:8080"],
         auth_for,
         host="0.0.0.0",
         port=8080,
+        max_request_body_size=serving.max_request_body_bytes,
+        shutdown_delay=serving.shutdown_delay_seconds,
+        drain_timeout=serving.shutdown_drain_seconds,
     )
 )
 ```
 
+`ServingSettings.from_env()` reads `BASE_URLS` and refuses an entry a server
+should not be published under: one that is not an absolute `https://` URL
+(`http://` is accepted for `localhost`, `127.0.0.0/8` and `::1`), one with a
+user name, password, query or fragment, and two entries with the same
+hostname. Unset, `base_urls` is empty and the server picks what to serve
+under, as the local default above does.
+
 The first base URL is **canonical**: it answers requests with no or an unknown
-`Host` header, such as container health probes addressing the pod IP. Register
+`Host` header, such as container health probes addressing the pod IP, unless
+[`strict_hosts`](#refusing-other-hostnames) refuses those. Register
 `{base_url}/auth/callback` as an allowed redirect URI with your IdP for every
 entry. With a single base URL, the same code serves one identity.
+
+#### Behind a reverse proxy
+
+Behind an ingress or a TLS terminator, the hostname a client used arrives in
+`X-Forwarded-Host`, and its address and scheme in `X-Forwarded-For` and
+`X-Forwarded-Proto`; `Host` is often the proxy's own target, such as the pod
+IP. uvicorn's proxy handling (`FORWARDED_ALLOW_IPS`) covers the address and the
+scheme but not the host, so every request would land on the canonical
+identity. Name the proxies in `trusted_proxies` instead:
+
+```python
+serve_http(mcp, base_urls, auth_for, trusted_proxies=["10.0.0.0/8"])
+```
+
+Entries are IP addresses, networks or `*`, as a sequence or one comma-separated
+string. The router then judges the peer each connection comes from. For a
+request from a trusted proxy it routes on the last `X-Forwarded-Host` entry
+(the one that proxy wrote; matched without case and port), hands that host to
+the app as its `Host`, so FastMCP's Host/Origin guard judges the hostname the
+client used, and applies `X-Forwarded-For` and `X-Forwarded-Proto` as uvicorn
+would. For any other peer nothing acts on these headers: its own `Host`
+decides, so a client that reaches the server directly cannot pick an identity
+with a header. Every trusted proxy must set, overwrite or append to
+`X-Forwarded-Host` itself. Behind one that passes the header through, the last
+entry is whatever the client sent, and the client picks the identity, past
+`strict_hosts` too; trust only proxies that write it. A proxy reached over
+IPv4 on a dual-stack listener (`host="::"`), whose address then reads
+`::ffff:10.0.0.5`, matches the IPv4 entry. uvicorn's own proxy handling is turned off, and passing
+`proxy_headers` or `forwarded_allow_ips` in `uvicorn_config` as well is a
+`ValueError`.
+
+#### Refusing other hostnames
+
+By default the canonical identity answers every request whose `Host` matches
+no base URL. FastMCP's Host/Origin guard narrows that, but always admits
+`localhost`, `127.0.0.1`, `::1` and the server's own address, whatever
+`allowed_hosts` says. On a public deployment a request addressed to the pod IP
+or to `localhost`, through a port-forward or from a DNS-rebinding page, so
+still reaches the canonical identity's MCP endpoint.
+
+`strict_hosts=True` publishes the server under its base URLs' hostnames only:
+the router answers `421 Misdirected Request` to a request for any other
+hostname, and to one without a `Host`, and calls no app. Behind a trusted
+proxy the forwarded host is the one judged. With `http://localhost:8000` as a
+base URL, for local development, `localhost` is a configured hostname and
+served as before.
+
+Health probes that address the pod IP get `421` as well, so answer them in
+front of the router, as the next section shows. Strict hosts plus health
+routes in the wrapper is the recommended setup on Kubernetes.
+
+#### Shutting down
+
+On Kubernetes a pod that receives `SIGTERM` leaves the Service endpoints only
+a moment later, so a server that closes its listener at once refuses requests
+that are still being routed to it. `serve_http` shuts down in steps instead:
+
+1. The first `SIGTERM` or `SIGINT` calls `on_shutdown_requested(signal)`, the
+   place to make a readiness probe report "not ready". It must return
+   promptly: the shutdown goes no further until it has. The listener stays open
+   and new requests are served for `shutdown_delay` seconds
+   (`SHUTDOWN_DELAY_SECONDS`).
+2. Then the listener closes, and the requests in flight get `drain_timeout`
+   seconds to finish (`SHUTDOWN_DRAIN_SECONDS`).
+3. Requests still running at the end of the drain period are cancelled. Their
+   number is logged once as a warning, without anything of the requests.
+   An event stream a client merely holds open is not among them: it is ended
+   as soon as the listener closes. That is sse-starlette's doing, from its
+   version 3.2 on; with an older one such a stream lasts the whole drain
+   period and counts as cancelled.
+4. A second signal at any point ends serving at once.
+
+```python
+import sys
+
+ready = True
+
+
+def not_ready(signal_number: int) -> None:
+    global ready
+    ready = False  # a /readyz route in wrap_app answers 503 from now on
+
+
+outcome = asyncio.run(
+    serve_http(
+        mcp,
+        base_urls,
+        auth_for,
+        on_shutdown_requested=not_ready,
+        shutdown_delay=serving.shutdown_delay_seconds,
+        drain_timeout=serving.shutdown_drain_seconds,
+    )
+)
+sys.exit(1 if outcome.forced else 0)
+```
+
+`serve_http` returns a `ServeOutcome` with the first signal, the number of
+requests cancelled and whether a second signal forced the end. It handles the
+signals itself and does not raise them again once serving has ended, so the
+process exits the way the caller says, here with status 0 after a clean
+shutdown. Without the keywords nothing is delayed and requests in flight get
+2 seconds, as before. An event stream a client holds open counts as a request
+in flight: it lasts the whole drain period and is then cancelled.
+
+#### In front of host routing
+
+`middleware` runs inside each hostname's app, after host routing and after
+FastMCP's Host/Origin guard. Two things belong in front of both: health routes,
+which must answer whatever `Host` a probe sends (a Kubernetes probe addresses
+the pod IP), and a correlation ID or access log that also covers the requests
+the router or the guard reject. `wrap_app` puts such a layer around the whole
+router:
+
+```python
+from starlette.responses import PlainTextResponse
+
+
+def with_health_routes(app):
+    async def outer(scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == "/livez":
+            await PlainTextResponse("ok")(scope, receive, send)
+            return
+        await app(scope, receive, send)
+
+    return outer
+
+
+asyncio.run(serve_http(mcp, base_urls, auth_for, wrap_app=with_health_routes))
+```
+
+The wrapper is called once and sees only `http` and `websocket` scopes.
+`serve_http` sends lifespan events to the router itself, so a wrapper cannot
+keep the per-hostname apps from starting.
 
 ### Surviving restarts
 
@@ -251,7 +401,12 @@ or with a query, fragment, credentials or dot segment — fail at startup.
 A `client_id` that matches no entry is refused with an OAuth error and a
 warning in the log, before anything else happens. The warning names the
 `client_id` by a hash, and for an `https://` URL its host, never in full:
-anyone can send any `client_id`, so it is attacker-chosen text. The token endpoint looks
+anyone can send any `client_id`, so it is attacker-chosen text. The form is
+`sha256:` and the first 16 hex digits of the SHA-256 of the `client_id`,
+followed by ` under https://<host>/` for an `https://` client ID, for example
+`sha256:0123456789abcdef under https://claude.ai/`. `shorten_client_id` returns
+it, so a server that writes records of its own about OAuth clients can name
+them the same way; the format is stable API. The token endpoint looks
 clients up the same way, so removing an entry stops that client from
 refreshing its tokens, not only from signing in again. Access tokens already
 issued stay valid until they expire.
@@ -319,8 +474,9 @@ filling the store every replica shares:
   with that trade-off in mind. The counters live in the store, hashed, so every replica shares
   them; they are not locked, so concurrent registrations can overshoot a
   quota by the number in flight. The source address is the one uvicorn
-  reports: behind a reverse proxy, let it trust `X-Forwarded-For` with
-  `FORWARDED_ALLOW_IPS`, or every client counts as the proxy.
+  reports: behind a reverse proxy, name the proxy in `trusted_proxies` (see
+  [Behind a reverse proxy](#behind-a-reverse-proxy)), or every client counts
+  as the proxy.
 - **Expiry of unused registrations.** A registration whose client never gets
   a token disappears after `DCR_UNUSED_REGISTRATION_TTL_SECONDS` (default
   2592000, 30 days). The first token, from a sign-in or an identity
@@ -442,7 +598,9 @@ overshoot a limit by the number in flight. A source address is an IPv4
 address or an IPv6 /64.
 
 Behind a reverse proxy or load balancer, let the server trust the proxy's
-`X-Forwarded-For` (uvicorn's `FORWARDED_ALLOW_IPS`). Otherwise every request
+`X-Forwarded-For`: name the proxy in `trusted_proxies` (see
+[Behind a reverse proxy](#behind-a-reverse-proxy)) or, without it, in
+uvicorn's `FORWARDED_ALLOW_IPS`. Otherwise every request
 comes from the proxy's address, and all users share one budget: with the
 defaults, the eleventh sign-in through the same client within 15 minutes gets
 `429`, for everyone. A refusal of a private or loopback address says so in the
@@ -576,13 +734,35 @@ asyncio.run(main())
 
 ### Environment variables
 
-Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`,
+Read by `OAuthStateSettings.from_env()`, except `BASE_URLS`,
+`MAX_REQUEST_BODY_BYTES` and the `SHUTDOWN_*` variables, which
+`ServingSettings.from_env()` reads, `ALLOWED_CLIENT_IDS`,
 `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` and the `DCR_*` variables, which
 `ClientAllowlist.from_env()` reads, the `OAUTH_*` variables, which
 `OAuthHardening.from_env()` reads, and the `UPSTREAM_*` variables, which
-`UpstreamSettings.from_env()` reads. Empty values count as unset. A value
-the reader refuses stops the server at startup, with an error that names the
-variable.
+`UpstreamSettings.from_env()` reads. Empty values count as unset.
+
+A value a reader refuses stops the server at startup. Each reader checks all
+its variables before it raises, so its error, a `SettingsError`, lists every
+refused value at once, one per line, naming the variable and what it must be.
+To report the violations of several readers together, collect them:
+
+```python
+from fastmcp_seaworthy import Violations
+
+found = Violations()
+with found.collect():
+    serving = ServingSettings.from_env()
+with found.collect():
+    state = OAuthStateSettings.from_env()
+with found.collect():
+    hardening = OAuthHardening.from_env()
+found.raise_if_any()  # one SettingsError with everything refused
+```
+
+The Secret column marks the variables whose values are secrets: take them from
+a secret store, never from a plain configuration file such as a Kubernetes
+ConfigMap. Their values appear in no log line and no error message.
 
 The table is generated from the catalog in `fastmcp_seaworthy.settings`, which
 a downstream package can extend with settings of its own (see
@@ -590,36 +770,40 @@ a downstream package can extend with settings of its own (see
 
 <!-- settings-table:start (generated: python -m fastmcp_seaworthy.settings) -->
 
-| Variable | Default | Valid values | Description |
-| --- | --- | --- | --- |
-| `JWT_SIGNING_KEY` | unset | at least 32 characters | Secret the server signs its tokens with and derives the store's encryption key from, e.g. from `secrets.token_urlsafe(32)`. Keep it in a secret store and stable across deployments. Unset, FastMCP derives both from the upstream client secret. Required with any `STORE_BACKEND` other than `file`. |
-| `STORE_BACKEND` | `file` | `file`, `dynamodb`, `postgres` | Where the OAuth state lives: FastMCP's own encrypted file store, a DynamoDB table or a PostgreSQL table. An unknown value is an error, not a fallback to `file`. |
-| `STORE_DYNAMODB_TABLE` | unset | a table name | DynamoDB table name. Required for `STORE_BACKEND=dynamodb`. |
-| `STORE_DYNAMODB_REGION` | unset | an AWS region | AWS region of the table. Unset, the AWS SDK's usual chain decides. |
-| `STORE_DYNAMODB_AUTO_CREATE` | `false` | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | Create a missing table at startup. Off, a missing table fails the rollout and the server needs no `dynamodb:CreateTable`. |
-| `STORE_POSTGRES_URL` | unset | `postgresql://` or `postgres://` URL with user name and password percent-encoded | PostgreSQL connection URL, `postgresql://user:password@db.example.com:5432/appdb`; libpq query parameters such as `?sslmode=require` are passed on to asyncpg. Required for `STORE_BACKEND=postgres`. Percent-encode `@`, `/`, `?` and `#` in the user name and password (`%40`, `%2F`, `%3F`, `%23`). Never logged (see [PostgreSQL table](#postgresql-table)). |
-| `STORE_POSTGRES_TABLE` | `fastmcp_oauth_state` | `table` or `schema.table`; each part lowercase letters, digits and underscores, not starting with a digit, at most 63 characters | Table name (see [PostgreSQL table](#postgresql-table)). Unqualified, it lives in the schema the connection's `search_path` resolves it to. |
-| `STORE_POSTGRES_AUTO_CREATE` | `false` | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | Create a missing table at startup. Off, a missing table fails the rollout and the server's role needs no `CREATE` on the schema. |
-| `ALLOWED_CLIENT_IDS` | unset | `client_id`s and `https://` URLs ending in `/`, separated by commas or whitespace | The OAuth clients the server accepts: exact `client_id`s, or `https://` URLs ending in `/` that allow every `client_id` under them (see [Limiting which clients connect](#limiting-which-clients-connect)). Unset, every client is accepted and DCR stays open (see `DCR_ENABLED`). Set, DCR is off. |
-| `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` | unset | redirect URI patterns of FastMCP's `allowed_client_redirect_uris`, separated by commas or whitespace | The redirect URIs a client sending the `client_id` of the upstream application's static client may use (e.g. `http://localhost:*`). Required when `ALLOWED_CLIENT_IDS` allows the upstream `client_id`, and applied to that client only (see [The upstream `client_id`](#the-upstream-client_id)). |
-| `DCR_ENABLED` | `auto` | `auto`, `true`, `false`, in any case | Whether the server offers Dynamic Client Registration (see [DCR clients](#dcr-clients)). `auto` offers it exactly when `ALLOWED_CLIENT_IDS` is unset. `true` together with `ALLOWED_CLIENT_IDS` is an error at startup. |
-| `DCR_MAX_REGISTRATIONS_PER_IP` | `10` | `0` or more; `0` means no limit | Registrations one source address (an IPv4 address or an IPv6 /64) may make per quota window while DCR is on. |
-| `DCR_MAX_REGISTRATIONS` | `100` | `0` or more; `0` means no limit | Registrations all sources together may make per quota window while DCR is on. |
-| `DCR_QUOTA_WINDOW_SECONDS` | `3600` | `1` or more | Length of the fixed window both quotas count in, in seconds. |
-| `DCR_UNUSED_REGISTRATION_TTL_SECONDS` | `2592000` (30 days) | `0` or more; `0` means registrations never expire | Seconds a registration stays in the store before its client got a first token. |
-| `OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS` | `900` | `1` to `900` | Lifetime of the access tokens the server issues, in seconds (see [Hardening the token state](#hardening-the-token-state)). |
-| `OAUTH_AUTHORIZATION_CODE_EXPIRY_SECONDS` | `60` | `1` to `60` | Lifetime of the authorization codes the server issues, in seconds. |
-| `OAUTH_REFRESH_GRACE_SECONDS` | `5` | `0` to `60`; `0` ends the grant on any reuse | How long after a refresh the previous refresh token may be presented once more and gets the same new pair, in seconds. Later, its reuse ends the grant. |
-| `OAUTH_MAX_REQUEST_BODY_BYTES` | `65536` | `0` or more; `0` means no limit | Largest request body the OAuth routes accept. |
-| `OAUTH_MAX_PENDING_AUTHORIZATIONS` | `10` | `0` or more; `0` means no limit | Authorizations one client may start from one source address (an IPv4 address or an IPv6 /64) within 15 minutes. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
-| `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | `60` | `0` or more; `0` means no limit | Requests one source address (an IPv4 address or an IPv6 /64) may send to `/token` per rate-limit window. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
-| `OAUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | `1` or more | Length of the fixed window `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` counts in, in seconds. |
-| `UPSTREAM_PROVIDER` | unset | `cognito`, `keycloak`, `entra` | Preset for the identity provider users sign in at, for `UpstreamSettings.build`. Unset, the server builds its auth provider itself, and the other `UPSTREAM_*` variables must be unset too. |
-| `UPSTREAM_ISSUER_URL` | unset | an `https://` issuer URL | The identity provider's issuer; its discovery document is read from `<issuer>/.well-known/openid-configuration` at startup. Cognito: `https://cognito-idp.<region>.amazonaws.com/<user-pool-id>`. Keycloak: `https://<host>/realms/<realm>` (`http://` only for localhost). Entra ID: `https://login.microsoftonline.com/<tenant>/v2.0`, one tenant, by ID or domain. Required with `UPSTREAM_PROVIDER`. |
-| `UPSTREAM_CLIENT_ID` | unset | a client ID | The server's client ID at the identity provider. Required with `UPSTREAM_PROVIDER`. |
-| `UPSTREAM_CLIENT_SECRET` | unset | a client secret | The server's client secret at the identity provider. Required for Cognito; for Keycloak and Entra ID only for a confidential client. |
-| `UPSTREAM_REQUIRED_SCOPES` | `openid` (Cognito, Keycloak) | scopes, separated by spaces or commas | Scopes every upstream access token must carry. Entra ID has no default and needs at least one scope of the app's own API, named without its identifier URI, such as `read`. |
-| `UPSTREAM_AUDIENCE` | unset | an audience | Keycloak: the `aud` every access token must carry (add an audience mapper); unset, `aud` is not checked. Entra ID: the app's identifier URI, default `api://<client-id>`; set the app's `accessTokenAcceptedVersion` to 2. Cognito: must be unset, its access tokens have no `aud` and their `client_id` claim is checked against `UPSTREAM_CLIENT_ID`. |
+| Variable | Default | Secret | Valid values | Description |
+| --- | --- | --- | --- | --- |
+| `BASE_URLS` | unset | no | absolute `https://` URLs, separated by commas; `http://` only for `localhost`, `127.0.0.0/8` and `::1`; no user name, password, query or fragment; one hostname each | The public base URLs the server is served under, canonical first (see [Serving several hostnames](#serving-several-hostnames)). Unset, the server decides what to serve under, for local development for instance; `serve_http` itself needs at least one. |
+| `MAX_REQUEST_BODY_BYTES` | `1048576` (1 MiB) | no | `1` or more | Largest request body the MCP endpoint accepts, for `serve_http(max_request_body_size=...)`; a larger one gets `413`. The OAuth routes have their own limit, `OAUTH_MAX_REQUEST_BODY_BYTES`. |
+| `SHUTDOWN_DELAY_SECONDS` | `0` | no | a number, `0` or more | Seconds the server keeps accepting requests after a termination signal, before it closes its listener. On Kubernetes, the time until the pod has left the Service endpoints. |
+| `SHUTDOWN_DRAIN_SECONDS` | `25` | no | a number above `0` | Seconds requests in flight get to finish once the listener is closed; those still running then are cancelled. Delay and drain together must stay below the time the platform waits before it kills the process (30 seconds by default on Kubernetes). |
+| `JWT_SIGNING_KEY` | unset | yes | at least 32 characters | Secret the server signs its tokens with and derives the store's encryption key from, e.g. from `secrets.token_urlsafe(32)`. Keep it in a secret store and stable across deployments. Unset, FastMCP derives both from the upstream client secret. Required with any `STORE_BACKEND` other than `file`. |
+| `STORE_BACKEND` | `file` | no | `file`, `dynamodb`, `postgres` | Where the OAuth state lives: FastMCP's own encrypted file store, a DynamoDB table or a PostgreSQL table. An unknown value is an error, not a fallback to `file`. |
+| `STORE_DYNAMODB_TABLE` | unset | no | a table name | DynamoDB table name. Required for `STORE_BACKEND=dynamodb`. |
+| `STORE_DYNAMODB_REGION` | unset | no | an AWS region | AWS region of the table. Unset, the AWS SDK's usual chain decides. |
+| `STORE_DYNAMODB_AUTO_CREATE` | `false` | no | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | Create a missing table at startup. Off, a missing table fails the rollout and the server needs no `dynamodb:CreateTable`. |
+| `STORE_POSTGRES_URL` | unset | yes | `postgresql://` or `postgres://` URL with user name and password percent-encoded | PostgreSQL connection URL, `postgresql://user:password@db.example.com:5432/appdb`; libpq query parameters such as `?sslmode=require` are passed on to asyncpg. Required for `STORE_BACKEND=postgres`. Percent-encode `@`, `/`, `?` and `#` in the user name and password (`%40`, `%2F`, `%3F`, `%23`). Never logged (see [PostgreSQL table](#postgresql-table)). |
+| `STORE_POSTGRES_TABLE` | `fastmcp_oauth_state` | no | `table` or `schema.table`; each part lowercase letters, digits and underscores, not starting with a digit, at most 63 characters | Table name (see [PostgreSQL table](#postgresql-table)). Unqualified, it lives in the schema the connection's `search_path` resolves it to. |
+| `STORE_POSTGRES_AUTO_CREATE` | `false` | no | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | Create a missing table at startup. Off, a missing table fails the rollout and the server's role needs no `CREATE` on the schema. |
+| `ALLOWED_CLIENT_IDS` | unset | no | `client_id`s and `https://` URLs ending in `/`, separated by commas or whitespace | The OAuth clients the server accepts: exact `client_id`s, or `https://` URLs ending in `/` that allow every `client_id` under them (see [Limiting which clients connect](#limiting-which-clients-connect)). Unset, every client is accepted and DCR stays open (see `DCR_ENABLED`). Set, DCR is off. |
+| `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` | unset | no | redirect URI patterns of FastMCP's `allowed_client_redirect_uris`, separated by commas or whitespace | The redirect URIs a client sending the `client_id` of the upstream application's static client may use (e.g. `http://localhost:*`). Required when `ALLOWED_CLIENT_IDS` allows the upstream `client_id`, and applied to that client only (see [The upstream `client_id`](#the-upstream-client_id)). |
+| `DCR_ENABLED` | `auto` | no | `auto`, `true`, `false`, in any case | Whether the server offers Dynamic Client Registration (see [DCR clients](#dcr-clients)). `auto` offers it exactly when `ALLOWED_CLIENT_IDS` is unset. `true` together with `ALLOWED_CLIENT_IDS` is an error at startup. |
+| `DCR_MAX_REGISTRATIONS_PER_IP` | `10` | no | `0` or more; `0` means no limit | Registrations one source address (an IPv4 address or an IPv6 /64) may make per quota window while DCR is on. |
+| `DCR_MAX_REGISTRATIONS` | `100` | no | `0` or more; `0` means no limit | Registrations all sources together may make per quota window while DCR is on. |
+| `DCR_QUOTA_WINDOW_SECONDS` | `3600` | no | `1` or more | Length of the fixed window both quotas count in, in seconds. |
+| `DCR_UNUSED_REGISTRATION_TTL_SECONDS` | `2592000` (30 days) | no | `0` or more; `0` means registrations never expire | Seconds a registration stays in the store before its client got a first token. |
+| `OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS` | `900` | no | `1` to `900` | Lifetime of the access tokens the server issues, in seconds (see [Hardening the token state](#hardening-the-token-state)). |
+| `OAUTH_AUTHORIZATION_CODE_EXPIRY_SECONDS` | `60` | no | `1` to `60` | Lifetime of the authorization codes the server issues, in seconds. |
+| `OAUTH_REFRESH_GRACE_SECONDS` | `5` | no | `0` to `60`; `0` ends the grant on any reuse | How long after a refresh the previous refresh token may be presented once more and gets the same new pair, in seconds. Later, its reuse ends the grant. |
+| `OAUTH_MAX_REQUEST_BODY_BYTES` | `65536` | no | `0` or more; `0` means no limit | Largest request body the OAuth routes accept. |
+| `OAUTH_MAX_PENDING_AUTHORIZATIONS` | `10` | no | `0` or more; `0` means no limit | Authorizations one client may start from one source address (an IPv4 address or an IPv6 /64) within 15 minutes. Behind a reverse proxy, name it in `serve_http(trusted_proxies=...)` or uvicorn's `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
+| `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | `60` | no | `0` or more; `0` means no limit | Requests one source address (an IPv4 address or an IPv6 /64) may send to `/token` per rate-limit window. Behind a reverse proxy, name it in `serve_http(trusted_proxies=...)` or uvicorn's `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
+| `OAUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | no | `1` or more | Length of the fixed window `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` counts in, in seconds. |
+| `UPSTREAM_PROVIDER` | unset | no | `cognito`, `keycloak`, `entra` | Preset for the identity provider users sign in at, for `UpstreamSettings.build`. Unset, the server builds its auth provider itself, and the other `UPSTREAM_*` variables must be unset too. |
+| `UPSTREAM_ISSUER_URL` | unset | no | an `https://` issuer URL | The identity provider's issuer; its discovery document is read from `<issuer>/.well-known/openid-configuration` at startup. Cognito: `https://cognito-idp.<region>.amazonaws.com/<user-pool-id>`. Keycloak: `https://<host>/realms/<realm>` (`http://` only for localhost). Entra ID: `https://login.microsoftonline.com/<tenant>/v2.0`, one tenant, by ID or domain. Required with `UPSTREAM_PROVIDER`. |
+| `UPSTREAM_CLIENT_ID` | unset | no | a client ID | The server's client ID at the identity provider. Required with `UPSTREAM_PROVIDER`. |
+| `UPSTREAM_CLIENT_SECRET` | unset | yes | a client secret | The server's client secret at the identity provider. Required for Cognito; for Keycloak and Entra ID only for a confidential client. |
+| `UPSTREAM_REQUIRED_SCOPES` | `openid` (Cognito, Keycloak) | no | scopes, separated by spaces or commas | Scopes every upstream access token must carry. Entra ID has no default and needs at least one scope of the app's own API, named without its identifier URI, such as `read`. |
+| `UPSTREAM_AUDIENCE` | unset | no | an audience | Keycloak: the `aud` every access token must carry (add an audience mapper); unset, `aud` is not checked. Entra ID: the app's identifier URI, default `api://<client-id>`; set the app's `accessTokenAcceptedVersion` to 2. Cognito: must be unset, its access tokens have no `aud` and their `client_id` claim is checked against `UPSTREAM_CLIENT_ID`. |
 
 <!-- settings-table:end -->
 
@@ -732,8 +916,9 @@ Entries without an expiry, such as DCR client registrations, are kept.
 
 ### `serve_http`
 
-`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None)`
-— serves `server` under every base URL until uvicorn stops. Mirrors
+`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False, wrap_app=None, on_shutdown_requested=None, shutdown_delay=0.0, drain_timeout=None)`
+— serves `server` under every base URL until uvicorn stops, and returns a
+`ServeOutcome`. Mirrors
 `FastMCP.run_http_async`: unset keywords fall back to FastMCP's settings, so
 `FASTMCP_*` environment variables keep working.
 
@@ -743,23 +928,96 @@ Entries without an expiry, such as DCR client registrations, are kept.
 | `base_urls` | `Sequence[str]` | Public base URLs, canonical first |
 | `auth_for` | `Callable[[str], AuthProvider \| None]` | Builds the provider for one base URL |
 | `client_storage` | `ClientStorage \| None` | Opened before any provider is built, closed once uvicorn stops |
+| `max_request_body_size` | `int \| None` | Largest request body the MCP endpoint of every hostname accepts, in bytes; a larger one gets `413`. `None` keeps FastMCP's default (4 MiB). Independent of `OAUTH_MAX_REQUEST_BODY_BYTES`, which limits the OAuth routes |
+| `trusted_proxies` | `str \| Sequence[str] \| None` | The reverse proxies whose `X-Forwarded-Host`, `-For` and `-Proto` the router acts on: IP addresses, networks or `*`. Turns uvicorn's own proxy handling off; `None` leaves it as it is (see [Behind a reverse proxy](#behind-a-reverse-proxy)) |
+| `strict_hosts` | `bool` | Answer `421` to a request for a hostname that is none of the base URLs', or without one, instead of serving it from the canonical identity (see [Refusing other hostnames](#refusing-other-hostnames)) |
+| `wrap_app` | `Callable[[ASGIApp], ASGIApp] \| None` | Called once with the host router; the app it returns is served in the router's place and receives every HTTP and WebSocket request first, including those the router or FastMCP's Host/Origin guard reject. It never receives lifespan events, which go to the router directly (see [In front of host routing](#in-front-of-host-routing)) |
+| `on_shutdown_requested` | `Callable[[int], Awaitable[None] \| None] \| None` | Called with the signal number when the first termination signal arrives, and awaited if it returns an awaitable, before anything closes. It must return promptly: nothing bounds the wait but a second signal. An exception in it is logged and does not stop the shutdown (see [Shutting down](#shutting-down)) |
+| `shutdown_delay` | `float` | Seconds the server keeps serving new requests after the first signal, before it closes its listener. Default `0` |
+| `drain_timeout` | `float \| None` | Seconds requests in flight get to finish once the listener is closed; `None` keeps 2 seconds. A `ValueError` next to `timeout_graceful_shutdown` in `uvicorn_config` |
 
-The remaining keywords are those of `FastMCP.run_http_async`. With
+The other keywords are those of `FastMCP.run_http_async`. With
 `host_origin_protection` enabled, `allowed_hosts` must list every public
 hostname, since one list applies to every identity's app.
 
+### `build_app`
+
+`build_app(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False, wrap_app=None)`
+— builds the ASGI app `serve_http` serves, without serving it: the host router
+with the `wrap_app` layer around it. It takes every keyword of `serve_http`
+that shapes the app, with the same meaning and default (a test compares the
+two signatures), so the app built here is the deployed one.
+
+### `running_app`
+
+`async with running_app(server, app, *, client_storage=None) as app` — runs an
+app from `build_app` in-process, without uvicorn and without a network port.
+It opens `client_storage`, holds the FastMCP server's lifespan open and runs
+the app's ASGI lifespan, startup on entering and shutdown on leaving; a failed
+startup raises. A test then sends requests through the same layers a
+deployment has:
+
+```python
+import httpx
+from fastmcp_seaworthy import build_app, running_app
+
+app = build_app(mcp, ["https://mcp.example.com"], auth_for, strict_hosts=True)
+async with running_app(mcp, app) as app:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://mcp.example.com"
+    ) as client:
+        response = await client.get("/.well-known/oauth-protected-resource/mcp")
+```
+
+One `running_app` per app at a time. With `trusted_proxies`, the peer the
+router judges is the one the transport reports
+(`httpx.ASGITransport(client=("10.0.0.7", 40000))`).
+
+### `ServeOutcome`
+
+`ServeOutcome(signal=None, cancelled_requests=0, forced=False)` — what
+`serve_http` returns. Frozen dataclass.
+
+| Attribute | Type | Description |
+| --- | --- | --- |
+| `signal` | `int \| None` | The first termination signal received; `None` if uvicorn stopped for another reason |
+| `cancelled_requests` | `int` | Requests still running when serving ended, cancelled at the end of the drain period or by a second signal |
+| `forced` | `bool` | Whether a second signal ended serving during the delay or the drain period |
+
 ### `build_host_router`
 
-`build_host_router(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None)`
-— builds the `HostRouter` that `serve_http` serves, for callers that run the ASGI
-app themselves. Those callers hold `server._lifespan_manager()` open around it
-if the server lifespan must outlive the router, as `serve_http` does.
+`build_host_router(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False)`
+— builds the `HostRouter` inside the app that `serve_http` serves, without the
+`wrap_app` layer; `build_app` builds the whole app. To run either without
+`serve_http`, use `running_app`, which holds the server lifespan open around
+it as `serve_http` does.
+`max_request_body_size` is the same limit as in `serve_http`; a value below 1
+or one that is not a whole number raises `ValueError`.
+With `trusted_proxies`, run the router with uvicorn's `proxy_headers=False`,
+as `serve_http` does: uvicorn's own handling would replace the peer's address
+before the router can judge it.
+
+### `ServingSettings`
+
+`ServingSettings(base_urls=(), max_request_body_bytes=1048576, shutdown_delay_seconds=0.0, shutdown_drain_seconds=25.0)`
+— where the server is published and how it takes requests and shuts down, for
+the keywords of `serve_http`. Frozen dataclass; construction raises
+`SettingsError` for a base URL that breaks the rule above, naming its position
+but not the URL, and for a number out of range.
+
+| Member | Description |
+| --- | --- |
+| `from_env(environ=None)` | Class method; reads `BASE_URLS`, `MAX_REQUEST_BODY_BYTES`, `SHUTDOWN_DELAY_SECONDS` and `SHUTDOWN_DRAIN_SECONDS` from `environ`, default `os.environ` |
+| `base_urls` | The public base URLs, canonical first; empty when `BASE_URLS` is unset |
+| `max_request_body_bytes` | For `serve_http(max_request_body_size=...)`; `None`, by direct construction only, keeps FastMCP's default |
+| `shutdown_delay_seconds`, `shutdown_drain_seconds` | How long the server keeps accepting requests after a termination signal, and how long requests in flight then get to finish |
 
 ### `OAuthStateSettings`
 
 `OAuthStateSettings(jwt_signing_key=None, store_backend="file", store_dynamodb_table=None, store_dynamodb_region=None, store_dynamodb_auto_create=False, store_postgres_url=None, store_postgres_table=None, store_postgres_auto_create=False)`
 — the signing key and the store an `OAuthProxy` keeps its state in. Frozen
-dataclass; construction raises `ValueError` for a signing key shorter than
+dataclass; construction raises `SettingsError` for a signing key shorter than
 `MIN_JWT_SIGNING_KEY_LENGTH` (32), a combination the server could not keep
 readable, a PostgreSQL URL asyncpg would misread or an invalid PostgreSQL
 table name. The two secrets, `jwt_signing_key` and `store_postgres_url`, are
@@ -797,7 +1055,7 @@ Returned by `build_client_storage`.
 `ClientAllowlist(client_ids=(), upstream_client_redirect_uris=(), registration=DynamicClientRegistration())`
 — the OAuth clients an `OAuthProxy` accepts, or every client when empty, the
 redirect URIs allowed for the upstream `client_id`, and the DCR policy.
-Frozen dataclass; construction raises `ValueError`, naming the entry's
+Frozen dataclass; construction raises `SettingsError`, naming the entry's
 position but not the entry, for a malformed entry, for redirect URIs without
 any client ID, and for client IDs together with `registration.enabled=True`.
 
@@ -815,7 +1073,7 @@ any client ID, and for client IDs together with `registration.enabled=True`.
 `DynamicClientRegistration(enabled=None, max_registrations_per_ip=10, max_registrations=100, quota_window_seconds=3600, unused_registration_ttl_seconds=2592000)`
 — whether an `OAuthProxy` offers DCR (`None` for `auto`) and its limits while
 it does; see [DCR clients](#dcr-clients). Frozen dataclass; construction
-raises `ValueError` for a negative count or a window that is not positive.
+raises `SettingsError` for a negative count or a window that is not positive.
 
 | Member | Description |
 | --- | --- |
@@ -828,7 +1086,7 @@ raises `ValueError` for a negative count or a window that is not positive.
 `OAuthHardening(access_token_expiry_seconds=900, authorization_code_expiry_seconds=60, refresh_grace_seconds=5, max_request_body_bytes=65536, max_pending_authorizations=10, max_token_requests_per_ip=60, rate_limit_window_seconds=60)`
 — lifetimes, refresh ledger, revocation and request limits of an
 `OAuthProxy`; see [Hardening the token state](#hardening-the-token-state).
-Frozen dataclass; construction raises `ValueError`, naming the environment
+Frozen dataclass; construction raises `SettingsError`, naming the environment
 variable, for a value out of its range.
 
 | Member | Description |
@@ -842,7 +1100,7 @@ variable, for a value out of its range.
 `UpstreamSettings(provider=None, issuer_url=None, client_id=None, client_secret=None, required_scopes=(), audience=None)`
 — the upstream identity provider and the app registered at it; see
 [Choosing the upstream IdP](#choosing-the-upstream-idp). Frozen dataclass;
-construction raises `ValueError`, naming the environment variable, for an
+construction raises `SettingsError`, naming the environment variable, for an
 unknown provider, a setting without a provider, or one the provider cannot
 use. `client_secret` is left out of `repr()` and every error message.
 
@@ -866,23 +1124,33 @@ The catalog of every environment variable above, from which the table in
 [Environment variables](#environment-variables) is generated
 (`python -m fastmcp_seaworthy.settings`). Tests hold each reader to it: a
 reader asks for exactly its catalogued variables, an unset variable yields the
-catalogued default, and a refused value names its variable.
+catalogued default, a refused value names its variable, and several refused
+values are reported in one error.
 
 | Member | Description |
 | --- | --- |
 | `Setting(name, reader, attribute, default, valid, description, shown_default=None, secret=False)` | One variable: the `from_env` that reads it, the attribute its value lands on (dotted for a nested object), the default, the valid values, and a Markdown description. Frozen dataclass |
 | `SETTINGS` | Every `Setting` this package reads, in the order of the table |
-| `markdown_table(settings)` | Renders settings as the table above. A downstream package passes `(*SETTINGS, *its_own)` to document all of them in one table |
+| `markdown_table(settings, *, secret_column=True)` | Renders settings as the table above, with a Secret column that says `yes` for an entry with `secret=True` and `no` otherwise; `secret_column=False` leaves that column out. A downstream package passes `(*SETTINGS, *its_own)` to document all of them in one table |
 | `reads(from_env, environ=None)` | Returns the variables `from_env` asks for, called with `environ` (default empty), so a downstream package can hold its own readers to its catalog entries. Raises `TypeError` for a reader that iterates the environment instead of asking by name |
 | `setting(name, settings=SETTINGS)` | Returns the entry of `name`; raises `KeyError` for one not catalogued |
 | `attribute_of(obj, setting)` | Follows `setting.attribute` on the object its reader returned |
+| `Violation(name, rule, value=None)` | One refused value: the variable, what it must be, worded to follow the name, and the value, which is `None` for a secret. `str()` gives `NAME rule -- got 'value'`. Frozen dataclass |
+| `SettingsError(violations, *, settings=None)` | What every reader raises: a `ValueError` whose `violations` holds each `Violation`, in catalog order, and whose message lists them one per line. The value of a catalogued secret is dropped. `settings` is the catalog for order and secrets, default `SETTINGS`; `SettingsError.of(name, rule, value=None)` builds one with a single violation |
+| `Violations()` | Collects violations to raise them as one error: `with found.collect():` keeps those of a `SettingsError` raised in the block, `found.add(name, rule, value=None)` records one, `found.raise_if_any()` raises a `SettingsError` if there are any, and `found.finish(build)` returns `build()` unless it or anything before was refused |
 
 ### `HostRouter`
 
-`HostRouter(apps, canonical_base_url)` — an ASGI app dispatching to per-hostname
-child apps keyed by base URL, and running every child's lifespan under its own.
-Rejects an empty mapping, two base URLs sharing a hostname, and a canonical base
-URL that is not among them.
+`HostRouter(apps, canonical_base_url, *, trusted_proxies=None, strict_hosts=False)` — an ASGI app
+dispatching to per-hostname child apps keyed by base URL, and running every
+child's lifespan under its own. Rejects an empty mapping, two base URLs sharing
+a hostname, and a canonical base URL that is not among them. With
+`trusted_proxies`, a request from a listed peer is routed on its
+`X-Forwarded-Host` (see [Behind a reverse proxy](#behind-a-reverse-proxy)); an
+entry that is not an IP address, a network or `*` raises `ValueError`.
+With `strict_hosts`, a request for a hostname of none of the base URLs, or
+without one, gets `421` and reaches no child (see
+[Refusing other hostnames](#refusing-other-hostnames)).
 
 ### Helpers
 
@@ -892,6 +1160,7 @@ URL that is not among them.
 | `check_distinct_hosts(base_urls)` | Raises `ValueError` for an entry without a hostname or two entries sharing one |
 | `host_of(base_url)` | Returns the lower-cased, port-less hostname of a base URL |
 | `storage_encryption_key(jwt_signing_key)` | Derives the store's Fernet key from a signing key, as FastMCP does |
+| `shorten_client_id(client_id)` | Returns the form a `client_id` is logged in: `sha256:` and the first 16 hex digits of its SHA-256, followed by ` under https://<host>/` for an `https://` client ID with a plain ASCII host. The format is stable; see [Limiting which clients connect](#limiting-which-clients-connect) |
 
 ## Contributing
 

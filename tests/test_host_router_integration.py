@@ -9,6 +9,7 @@ whole design exists to prevent.
 """
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import httpx2
@@ -18,6 +19,7 @@ from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
 from fastmcp.server.http import create_streamable_http_app
 
 from fastmcp_seaworthy.host_router import HostRouter
+from fastmcp_seaworthy.serve import build_host_router
 
 PRIMARY = "https://mcp.example.io"
 ALIAS = "https://mcp.example.com"
@@ -241,3 +243,179 @@ async def _initialize_on_every_host(router):
 
         assert response.status_code == 200, (host, response.text)
         assert response.headers.get("mcp-session-id"), host
+
+
+# ---------------------------------------------------------------------------
+# Request body limit
+# ---------------------------------------------------------------------------
+
+
+async def _post_mcp(app, host: str, body: bytes):
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        return await client.post(
+            "/mcp",
+            headers={
+                "Host": host,
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
+            content=body,
+        )
+
+
+def _initialize_body(padding: int = 0) -> bytes:
+    """An ``initialize`` request, padded to carry at least ``padding`` bytes."""
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test" + "x" * padding, "version": "1"},
+            },
+        }
+    ).encode()
+
+
+@pytest.mark.asyncio
+async def test_the_body_limit_applies_on_every_hostname():
+    server = FastMCP(name="test-server")
+    router = build_host_router(
+        server, [PRIMARY, ALIAS], lambda _: None, max_request_body_size=1024
+    )
+    small, large = _initialize_body(), _initialize_body(padding=2048)
+    assert len(small) <= 512
+    assert len(large) > 2048
+
+    async with server._lifespan_manager(), running(router):
+        for host in ("mcp.example.io", "mcp.example.com"):
+            assert (await _post_mcp(router, host, large)).status_code == 413, host
+            served = await _post_mcp(router, host, small)
+            assert served.status_code == 200, (host, served.text)
+
+
+# ---------------------------------------------------------------------------
+# Trusted proxies
+# ---------------------------------------------------------------------------
+
+ASGI_PEER = "127.0.0.1"
+"""The peer ``httpx2.ASGITransport`` reports for every request."""
+
+
+def _behind_a_proxy(trusted_proxies):
+    """Two identities with FastMCP's guard admitting their hostnames only."""
+    return build_host_router(
+        FastMCP(name="test-server"),
+        [PRIMARY, ALIAS],
+        _auth,
+        host_origin_protection=True,
+        allowed_hosts=["mcp.example.io", "mcp.example.com"],
+        trusted_proxies=trusted_proxies,
+    )
+
+
+async def _get_forwarded(router, host: str, forwarded_host: str):
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=router), base_url="http://testserver"
+    ) as client:
+        return await client.get(
+            PRM_PATH, headers={"Host": host, "X-Forwarded-Host": forwarded_host}
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_proxys_forwarded_host_reaches_its_identity_and_the_guard():
+    """The ingress forwards to the pod IP: without the forwarded host the
+    guard would refuse the request, and the router would pick the canonical
+    identity for it."""
+    router = _behind_a_proxy([ASGI_PEER])
+
+    response = await _get_forwarded(router, "10.0.0.7:8080", "mcp.example.com")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["resource"] == f"{ALIAS}/mcp"
+
+
+@pytest.mark.asyncio
+async def test_an_untrusted_peer_cannot_pick_an_identity_with_a_header():
+    router = _behind_a_proxy(["192.0.2.1"])
+
+    # Its own Host decides: the canonical identity, whatever it claims.
+    chosen = await _get_forwarded(router, "mcp.example.io", "mcp.example.com")
+    assert chosen.json()["resource"] == f"{PRIMARY}/mcp"
+    # And the guard judges that Host, not the forwarded one.
+    refused = await _get_forwarded(router, "10.0.0.7:8080", "mcp.example.com")
+    assert refused.status_code == 421
+
+
+@pytest.mark.asyncio
+async def test_the_guard_judges_the_forwarded_host():
+    """A trusted proxy forwarding a hostname nobody configured gets the
+    guard's refusal, not the canonical identity."""
+    router = _behind_a_proxy([ASGI_PEER])
+
+    response = await _get_forwarded(router, "mcp.example.io", "other.example.net")
+
+    assert response.status_code == 421
+
+
+# ---------------------------------------------------------------------------
+# Strict hosts
+# ---------------------------------------------------------------------------
+
+
+def _strict(**kwargs):
+    return build_host_router(
+        FastMCP(name="test-server"), [PRIMARY, ALIAS], _auth, **kwargs
+    )
+
+
+@pytest.mark.asyncio
+async def test_strict_hosts_serve_only_the_configured_hostnames():
+    router = _strict(strict_hosts=True)
+
+    for host, base_url in (("mcp.example.io", PRIMARY), ("mcp.example.com:443", ALIAS)):
+        assert (await _get(router, PRM_PATH, host)).json()["resource"] == (
+            f"{base_url}/mcp"
+        )
+    for host in (
+        "other.example.net",
+        "localhost:8000",
+        "127.0.0.1",
+        "[::1]",
+        "10.0.1.7",
+    ):
+        refused = await _get(router, PRM_PATH, host)
+        assert refused.status_code == 421, host
+        assert refused.text == "Misdirected Request"
+
+
+@pytest.mark.asyncio
+async def test_strict_hosts_close_what_the_guard_leaves_open():
+    """FastMCP's guard admits the loopback names whatever allowed_hosts say,
+    which reaches the canonical identity; the strict router refuses first."""
+    guarded = {
+        "host_origin_protection": True,
+        "allowed_hosts": ["mcp.example.io", "mcp.example.com"],
+    }
+
+    admitted = await _get(_strict(**guarded), PRM_PATH, "localhost")
+    assert admitted.status_code == 200
+    assert admitted.json()["resource"] == f"{PRIMARY}/mcp"
+
+    refused = await _get(_strict(strict_hosts=True, **guarded), PRM_PATH, "localhost")
+    assert refused.status_code == 421
+
+
+@pytest.mark.asyncio
+async def test_strict_hosts_serve_the_forwarded_host_of_a_trusted_proxy():
+    router = _strict(strict_hosts=True, trusted_proxies=[ASGI_PEER])
+
+    served = await _get_forwarded(router, "10.0.0.7:8080", "mcp.example.com")
+    assert served.json()["resource"] == f"{ALIAS}/mcp"
+    refused = await _get_forwarded(router, "mcp.example.com", "other.example.net")
+    assert refused.status_code == 421

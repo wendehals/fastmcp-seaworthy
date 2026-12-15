@@ -57,11 +57,13 @@ def _everything_shown(excinfo: pytest.ExceptionInfo[BaseException]) -> str:
 
 class TestValidation:
     def test_requires_a_url_naming_the_setting(self):
-        with pytest.raises(ValueError, match="requires STORE_POSTGRES_URL"):
+        with pytest.raises(ValueError, match="STORE_POSTGRES_URL is required"):
             OAuthStateSettings(jwt_signing_key=SIGNING_KEY, store_backend="postgres")
 
     def test_requires_the_signing_key(self):
-        with pytest.raises(ValueError, match="requires JWT_SIGNING_KEY"):
+        with pytest.raises(
+            ValueError, match="JWT_SIGNING_KEY is required for STORE_BACKEND"
+        ):
             OAuthStateSettings(store_backend="postgres", store_postgres_url=URL)
 
     @pytest.mark.parametrize("scheme", ["postgresql", "postgres"])

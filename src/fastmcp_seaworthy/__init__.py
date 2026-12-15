@@ -15,10 +15,21 @@
   underneath :mod:`~fastmcp_seaworthy.serve`.
 """
 
-from .clients import ClientAllowlist, DynamicClientRegistration
+from .clients import ClientAllowlist, DynamicClientRegistration, shorten_client_id
 from .hardening import OAuthHardening
 from .host_router import HostRouter, check_distinct_hosts, host_of, split_base_urls
-from .serve import AuthFactory, build_host_router, serve_http
+from .serve import (
+    AppWrapper,
+    AuthFactory,
+    ServeOutcome,
+    ServingSettings,
+    ShutdownCallback,
+    build_app,
+    build_host_router,
+    running_app,
+    serve_http,
+)
+from .settings import SettingsError, Violation, Violations
 from .storage import (
     DEFAULT_POSTGRES_TABLE,
     MIN_JWT_SIGNING_KEY_LENGTH,
@@ -33,6 +44,7 @@ from .upstream import UpstreamSettings, VerificationUnavailableMiddleware
 __all__ = [
     "DEFAULT_POSTGRES_TABLE",
     "MIN_JWT_SIGNING_KEY_LENGTH",
+    "AppWrapper",
     "AuthFactory",
     "ClientAllowlist",
     "ClientStorage",
@@ -40,14 +52,23 @@ __all__ = [
     "HostRouter",
     "OAuthHardening",
     "OAuthStateSettings",
+    "ServeOutcome",
+    "ServingSettings",
+    "SettingsError",
+    "ShutdownCallback",
     "StoreBackend",
     "UpstreamSettings",
     "VerificationUnavailableMiddleware",
+    "Violation",
+    "Violations",
+    "build_app",
     "build_client_storage",
     "build_host_router",
     "check_distinct_hosts",
     "host_of",
+    "running_app",
     "serve_http",
+    "shorten_client_id",
     "split_base_urls",
     "storage_encryption_key",
 ]

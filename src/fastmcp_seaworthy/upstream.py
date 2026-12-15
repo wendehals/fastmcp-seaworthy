@@ -57,6 +57,8 @@ from pydantic import AnyHttpUrl
 from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
 
+from .settings import SettingsError, Violations
+
 if TYPE_CHECKING:
     from fastmcp.server.auth.oauth_proxy import OAuthProxy
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -377,42 +379,46 @@ def _split(raw: str | None) -> tuple[str, ...]:
 
 
 def _check_issuer(provider: UpstreamProviderName, issuer_url: str) -> None:
-    parts = urlsplit(issuer_url)
-    secure = parts.scheme == "https" or (
-        parts.scheme == "http" and parts.hostname in _LOOPBACK_HOSTS
+    def refused(rule: str) -> SettingsError:
+        return SettingsError.of("UPSTREAM_ISSUER_URL", rule, issuer_url)
+
+    try:
+        parts = urlsplit(issuer_url)
+        hostname = parts.hostname
+    except ValueError:  # e.g. an unbalanced IPv6 bracket
+        parts = hostname = None
+    secure = parts is not None and (
+        parts.scheme == "https"
+        or (parts.scheme == "http" and hostname in _LOOPBACK_HOSTS)
     )
-    if not secure or not parts.netloc or parts.query or parts.fragment:
-        raise ValueError(
-            "UPSTREAM_ISSUER_URL must be an https:// URL without query or "
-            f"fragment (http:// only for localhost) -- got {issuer_url!r}"
+    if parts is None or not secure or not parts.netloc or parts.query or parts.fragment:
+        raise refused(
+            "must be an https:// URL without query or fragment (http:// only "
+            "for localhost)"
         )
     if provider == "cognito" and not _COGNITO_ISSUER.fullmatch(issuer_url):
-        raise ValueError(
-            "UPSTREAM_ISSUER_URL for cognito must be "
-            "https://cognito-idp.<region>.amazonaws.com/<user-pool-id> "
-            f"-- got {issuer_url!r}"
+        raise refused(
+            "for cognito must be "
+            "https://cognito-idp.<region>.amazonaws.com/<user-pool-id>"
         )
     if provider == "keycloak" and not _KEYCLOAK_ISSUER.fullmatch(
         issuer_url.split("://", 1)[1]
     ):
-        raise ValueError(
-            "UPSTREAM_ISSUER_URL for keycloak must be the realm's issuer, "
-            f"https://<host>/realms/<realm> -- got {issuer_url!r}"
+        raise refused(
+            "for keycloak must be the realm's issuer, https://<host>/realms/<realm>"
         )
     if provider == "entra":
         match = _ENTRA_ISSUER.fullmatch(issuer_url)
         if match is None:
-            raise ValueError(
-                "UPSTREAM_ISSUER_URL for entra must be "
-                "https://login.microsoftonline.com/<tenant>/v2.0 "
-                f"-- got {issuer_url!r}"
+            raise refused(
+                "for entra must be https://login.microsoftonline.com/<tenant>/v2.0"
             )
         if match["tenant"].lower() in _ENTRA_MULTI_TENANT:
-            raise ValueError(
-                "UPSTREAM_ISSUER_URL for entra must name one tenant, by ID or "
-                f"domain, not {match['tenant']!r}: tokens of a multi-tenant "
-                "authority carry each user's own tenant as issuer, which leaves "
-                "nothing to check them against"
+            raise refused(
+                "for entra must name one tenant, by ID or domain, not "
+                f"{match['tenant']!r}: tokens of a multi-tenant authority carry "
+                "each user's own tenant as issuer, which leaves nothing to check "
+                "them against"
             )
 
 
@@ -447,8 +453,9 @@ class UpstreamSettings:
             :attr:`client_id`.
 
     Raises:
-        ValueError: From construction, for an unknown provider, a setting
-            without a provider, or one the provider cannot use.
+        SettingsError: From construction, a ``ValueError`` for an unknown
+            provider or a setting without a provider, or naming every setting
+            the provider misses or cannot use.
     """
 
     provider: UpstreamProviderName | None = None
@@ -459,6 +466,7 @@ class UpstreamSettings:
     audience: str | None = None
 
     def __post_init__(self) -> None:
+        providers = ", ".join(get_args(UpstreamProviderName))
         if self.provider is None:
             others = {
                 "UPSTREAM_ISSUER_URL": self.issuer_url,
@@ -469,51 +477,56 @@ class UpstreamSettings:
             }
             set_ones = [name for name, value in others.items() if value]
             if set_ones:
-                raise ValueError(
-                    f"{', '.join(set_ones)} set, but UPSTREAM_PROVIDER is not: "
-                    f"set it to one of {', '.join(get_args(UpstreamProviderName))}"
+                raise SettingsError.of(
+                    "UPSTREAM_PROVIDER",
+                    f"must be one of {providers}, since {', '.join(set_ones)} "
+                    f"{'is' if len(set_ones) == 1 else 'are'} set",
                 )
             return
         if self.provider not in get_args(UpstreamProviderName):
-            raise ValueError(
-                "UPSTREAM_PROVIDER must be one of "
-                f"{', '.join(get_args(UpstreamProviderName))} -- got {self.provider!r}"
+            # Which rules the other settings follow depends on the provider,
+            # so there is nothing more to check without one.
+            raise SettingsError.of(
+                "UPSTREAM_PROVIDER", f"must be one of {providers}", str(self.provider)
             )
+        found = Violations()
+        required = f"is required for UPSTREAM_PROVIDER={self.provider}"
         if not self.issuer_url:
-            raise ValueError(
-                f"UPSTREAM_PROVIDER={self.provider} requires UPSTREAM_ISSUER_URL"
-            )
-        if self.issuer_url.endswith("/"):
-            object.__setattr__(self, "issuer_url", self.issuer_url.rstrip("/"))
-        _check_issuer(self.provider, cast("str", self.issuer_url))
+            found.add("UPSTREAM_ISSUER_URL", required)
+        else:
+            if self.issuer_url.endswith("/"):
+                object.__setattr__(self, "issuer_url", self.issuer_url.rstrip("/"))
+            with found.collect():
+                _check_issuer(self.provider, cast("str", self.issuer_url))
         if not self.client_id:
-            raise ValueError(
-                f"UPSTREAM_PROVIDER={self.provider} requires UPSTREAM_CLIENT_ID"
-            )
+            found.add("UPSTREAM_CLIENT_ID", required)
         if self.provider == "cognito":
             if not self.client_secret:
-                raise ValueError(
-                    "UPSTREAM_PROVIDER=cognito requires UPSTREAM_CLIENT_SECRET"
-                )
+                found.add("UPSTREAM_CLIENT_SECRET", required)
             if self.audience:
-                raise ValueError(
-                    "UPSTREAM_AUDIENCE must be unset for cognito: Cognito access "
+                found.add(
+                    "UPSTREAM_AUDIENCE",
+                    "must be unset for cognito: Cognito access "
                     "tokens carry no aud claim, so their client_id claim is "
-                    "checked against UPSTREAM_CLIENT_ID instead"
+                    "checked against UPSTREAM_CLIENT_ID instead",
                 )
         prefixed = [scope for scope in self.required_scopes if "/" in scope]
         if self.provider == "entra" and prefixed:
-            raise ValueError(
-                "UPSTREAM_REQUIRED_SCOPES for entra must name scopes without the "
-                f"identifier URI, such as read rather than api://my-app/read -- got "
-                f"{', '.join(prefixed)}; set the identifier URI in UPSTREAM_AUDIENCE"
+            found.add(
+                "UPSTREAM_REQUIRED_SCOPES",
+                "for entra must name scopes without the identifier URI, such as "
+                "read rather than api://my-app/read; set the identifier URI in "
+                "UPSTREAM_AUDIENCE",
+                ", ".join(prefixed),
             )
-        if self.provider == "entra" and not set(self.required_scopes) - _OIDC_SCOPES:
-            raise ValueError(
-                "UPSTREAM_REQUIRED_SCOPES for entra must name at least one scope "
+        elif self.provider == "entra" and not set(self.required_scopes) - _OIDC_SCOPES:
+            found.add(
+                "UPSTREAM_REQUIRED_SCOPES",
+                "for entra must name at least one scope "
                 "of the app's own API, such as read: Entra ID access tokens "
-                f"carry no {', '.join(sorted(_OIDC_SCOPES))} scope to check"
+                f"carry no {', '.join(sorted(_OIDC_SCOPES))} scope to check",
             )
+        found.raise_if_any()
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> UpstreamSettings:
@@ -537,7 +550,8 @@ class UpstreamSettings:
             environ: Where to read from. Defaults to ``os.environ``.
 
         Raises:
-            ValueError: For a combination :class:`UpstreamSettings` refuses.
+            SettingsError: A ``ValueError`` naming every setting
+                :class:`UpstreamSettings` refuses, not only the first.
         """
         env = os.environ if environ is None else environ
         return cls(

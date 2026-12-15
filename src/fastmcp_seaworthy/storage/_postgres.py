@@ -6,11 +6,13 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from ..settings import SettingsError
 from ._factory import StoreFactory, env_flag
 
 if TYPE_CHECKING:
     from key_value.aio.stores.base import BaseContextManagerStore
 
+    from ..settings import Violations
     from ._settings import OAuthStateSettings
 
 DEFAULT_POSTGRES_TABLE = "fastmcp_oauth_state"
@@ -37,10 +39,15 @@ def _validate_url(url: str) -> None:
     keeps the password confined to the part that is never shown. The messages
     name the problem only: this is the one place the raw URL is at hand.
     """
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:  # e.g. an unbalanced IPv6 bracket
+        raise SettingsError.of(
+            "STORE_POSTGRES_URL", "must be a postgresql:// or postgres:// URL"
+        ) from None
     if parts.scheme not in _POSTGRES_SCHEMES:
-        raise ValueError(
-            "STORE_POSTGRES_URL must start with postgresql:// or postgres://"
+        raise SettingsError.of(
+            "STORE_POSTGRES_URL", "must start with postgresql:// or postgres://"
         )
     if (
         parts.netloc.count("@") > 1
@@ -48,10 +55,11 @@ def _validate_url(url: str) -> None:
         or "@" in parts.query
         or "@" in parts.fragment
     ):
-        raise ValueError(
-            "STORE_POSTGRES_URL cannot be split into credentials and host: "
+        raise SettingsError.of(
+            "STORE_POSTGRES_URL",
+            "cannot be split into credentials and host: "
             "percent-encode '@', '/', '?' and '#' in the user name and password "
-            "(as %40, %2F, %3F and %23)"
+            "(as %40, %2F, %3F and %23)",
         )
 
 
@@ -97,36 +105,32 @@ def _validate_table(qualified: str) -> None:
     name is never found, and with auto-create off the server never starts. An
     optional schema in front, ``schema.table``, follows the same rules.
     """
+
+    def refused(rule: str) -> SettingsError:
+        return SettingsError.of("STORE_POSTGRES_TABLE", rule, qualified)
+
     if qualified.count(".") > 1:
-        raise ValueError(
-            "STORE_POSTGRES_TABLE must be a table name or schema.table "
-            f"-- got {qualified!r}"
-        )
+        raise refused("must be a table name or schema.table")
     schema, table = _split_table(qualified)
     for kind, name in (("schema", schema), ("table", table)):
         if name is None:
             continue
         if not name or not name.replace("_", "").isalnum():
-            raise ValueError(
-                f"STORE_POSTGRES_TABLE: the {kind} name must contain only letters, "
-                f"digits and underscores -- got {qualified!r}"
+            raise refused(
+                f"must have a {kind} name of only letters, digits and underscores"
             )
         if name[0].isdigit():
-            raise ValueError(
-                f"STORE_POSTGRES_TABLE: the {kind} name must not start with a "
-                f"digit -- got {qualified!r}"
-            )
+            raise refused(f"must have a {kind} name that does not start with a digit")
         if len(name) > _POSTGRES_MAX_IDENTIFIER_LENGTH:
-            raise ValueError(
-                f"STORE_POSTGRES_TABLE: the {kind} name must be at most "
-                f"{_POSTGRES_MAX_IDENTIFIER_LENGTH} characters -- got {len(name)}"
+            raise refused(
+                f"must have a {kind} name of at most "
+                f"{_POSTGRES_MAX_IDENTIFIER_LENGTH} characters, not {len(name)}"
             )
         if name != name.lower():
-            raise ValueError(
-                f"STORE_POSTGRES_TABLE: the {kind} name must be lowercase -- "
-                "PostgreSQL folds the name the table is created under to "
-                f"lowercase, and the store would then never find it -- got "
-                f"{qualified!r}"
+            raise refused(
+                f"must have a lowercase {kind} name -- PostgreSQL folds the name "
+                "the table is created under to lowercase, and the store would "
+                "then never find it"
             )
 
 
@@ -152,21 +156,28 @@ class PostgresStoreFactory(StoreFactory):
     extra = "postgres"
     location_variables = ("STORE_POSTGRES_URL", "STORE_POSTGRES_TABLE")
 
-    def settings_from_env(self, environ: Mapping[str, str]) -> dict[str, Any]:
-        return {
+    def settings_from_env(
+        self, environ: Mapping[str, str], found: Violations
+    ) -> dict[str, Any]:
+        settings: dict[str, Any] = {
             "store_postgres_url": environ.get("STORE_POSTGRES_URL") or None,
             "store_postgres_table": environ.get("STORE_POSTGRES_TABLE") or None,
-            "store_postgres_auto_create": env_flag(
-                environ, "STORE_POSTGRES_AUTO_CREATE", default=False
-            ),
         }
+        with found.collect():
+            settings["store_postgres_auto_create"] = env_flag(
+                environ, "STORE_POSTGRES_AUTO_CREATE", default=False
+            )
+        return settings
 
-    def validate(self, settings: OAuthStateSettings) -> None:
+    def validate(self, settings: OAuthStateSettings, found: Violations) -> None:
         if not settings.store_postgres_url:
-            raise ValueError("STORE_BACKEND=postgres requires STORE_POSTGRES_URL")
-        _validate_url(settings.store_postgres_url)
+            found.add("STORE_POSTGRES_URL", "is required for STORE_BACKEND=postgres")
+        else:
+            with found.collect():
+                _validate_url(settings.store_postgres_url)
         if settings.store_postgres_table is not None:
-            _validate_table(settings.store_postgres_table)
+            with found.collect():
+                _validate_table(settings.store_postgres_table)
 
     def location(self, settings: OAuthStateSettings) -> str:
         assert settings.store_postgres_url is not None  # validate()
