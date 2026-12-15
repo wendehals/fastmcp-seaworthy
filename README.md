@@ -145,7 +145,8 @@ hostname. Unset, `base_urls` is empty and the server picks what to serve
 under, as the local default above does.
 
 The first base URL is **canonical**: it answers requests with no or an unknown
-`Host` header, such as container health probes addressing the pod IP. Register
+`Host` header, such as container health probes addressing the pod IP, unless
+[`strict_hosts`](#refusing-other-hostnames) refuses those. Register
 `{base_url}/auth/callback` as an allowed redirect URI with your IdP for every
 entry. With a single base URL, the same code serves one identity.
 
@@ -173,6 +174,26 @@ decides, so a client that reaches the server directly cannot pick an identity
 with a header. uvicorn's own proxy handling is turned off, and passing
 `proxy_headers` or `forwarded_allow_ips` in `uvicorn_config` as well is a
 `ValueError`.
+
+#### Refusing other hostnames
+
+By default the canonical identity answers every request whose `Host` matches
+no base URL. FastMCP's Host/Origin guard narrows that, but always admits
+`localhost`, `127.0.0.1`, `::1` and the server's own address, whatever
+`allowed_hosts` says. On a public deployment a request addressed to the pod IP
+or to `localhost`, through a port-forward or from a DNS-rebinding page, so
+still reaches the canonical identity's MCP endpoint.
+
+`strict_hosts=True` publishes the server under its base URLs' hostnames only:
+the router answers `421 Misdirected Request` to a request for any other
+hostname, and to one without a `Host`, and calls no app. Behind a trusted
+proxy the forwarded host is the one judged. With `http://localhost:8000` as a
+base URL, for local development, `localhost` is a configured hostname and
+served as before.
+
+Health probes that address the pod IP get `421` as well, so answer them in
+front of the router, as the next section shows. Strict hosts plus health
+routes in the wrapper is the recommended setup on Kubernetes.
 
 #### In front of host routing
 
@@ -832,7 +853,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 
 ### `serve_http`
 
-`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, wrap_app=None)`
+`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False, wrap_app=None)`
 — serves `server` under every base URL until uvicorn stops. Mirrors
 `FastMCP.run_http_async`: unset keywords fall back to FastMCP's settings, so
 `FASTMCP_*` environment variables keep working.
@@ -845,6 +866,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 | `client_storage` | `ClientStorage \| None` | Opened before any provider is built, closed once uvicorn stops |
 | `max_request_body_size` | `int \| None` | Largest request body the MCP endpoint of every hostname accepts, in bytes; a larger one gets `413`. `None` keeps FastMCP's default (4 MiB). Independent of `OAUTH_MAX_REQUEST_BODY_BYTES`, which limits the OAuth routes |
 | `trusted_proxies` | `str \| Sequence[str] \| None` | The reverse proxies whose `X-Forwarded-Host`, `-For` and `-Proto` the router acts on: IP addresses, networks or `*`. Turns uvicorn's own proxy handling off; `None` leaves it as it is (see [Behind a reverse proxy](#behind-a-reverse-proxy)) |
+| `strict_hosts` | `bool` | Answer `421` to a request for a hostname that is none of the base URLs', or without one, instead of serving it from the canonical identity (see [Refusing other hostnames](#refusing-other-hostnames)) |
 | `wrap_app` | `Callable[[ASGIApp], ASGIApp] \| None` | Called once with the host router; the app it returns is served in the router's place and receives every HTTP and WebSocket request first, including those the router or FastMCP's Host/Origin guard reject. It never receives lifespan events, which go to the router directly (see [In front of host routing](#in-front-of-host-routing)) |
 
 The other keywords are those of `FastMCP.run_http_async`. With
@@ -853,7 +875,7 @@ hostname, since one list applies to every identity's app.
 
 ### `build_host_router`
 
-`build_host_router(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None)`
+`build_host_router(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False)`
 — builds the `HostRouter` that `serve_http` serves, for callers that run the ASGI
 app themselves. Those callers hold `server._lifespan_manager()` open around it
 if the server lifespan must outlive the router, as `serve_http` does.
@@ -1006,13 +1028,16 @@ values are reported in one error.
 
 ### `HostRouter`
 
-`HostRouter(apps, canonical_base_url, *, trusted_proxies=None)` — an ASGI app
+`HostRouter(apps, canonical_base_url, *, trusted_proxies=None, strict_hosts=False)` — an ASGI app
 dispatching to per-hostname child apps keyed by base URL, and running every
 child's lifespan under its own. Rejects an empty mapping, two base URLs sharing
 a hostname, and a canonical base URL that is not among them. With
 `trusted_proxies`, a request from a listed peer is routed on its
 `X-Forwarded-Host` (see [Behind a reverse proxy](#behind-a-reverse-proxy)); an
 entry that is not an IP address, a network or `*` raises `ValueError`.
+With `strict_hosts`, a request for a hostname of none of the base URLs, or
+without one, gets `421` and reaches no child (see
+[Refusing other hostnames](#refusing-other-hostnames)).
 
 ### Helpers
 

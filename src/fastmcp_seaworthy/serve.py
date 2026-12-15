@@ -316,13 +316,14 @@ def build_host_router(
     session_idle_timeout: float | Literal["auto"] | None = None,
     max_request_body_size: int | None = None,
     trusted_proxies: str | Sequence[str] | None = None,
+    strict_hosts: bool = False,
 ) -> HostRouter:
     """Build one streamable-HTTP app per base URL over ``server``, routed on ``Host``.
 
     The tool catalog and the server lifespan stay shared: this duplicates the
     front door, not the backend. The first base URL is canonical -- it answers
     requests with no or an unknown ``Host``, such as health probes addressing
-    the pod IP.
+    the pod IP, unless ``strict_hosts`` refuses those.
 
     Construct ``server`` without ``auth=``: auth is supplied per app here, and a
     server never served through its own ``http_app()`` cannot be reached
@@ -369,6 +370,10 @@ def build_host_router(
             see :class:`~fastmcp_seaworthy.host_router.HostRouter`. A caller
             that runs the router under its own uvicorn turns uvicorn's proxy
             handling off (``proxy_headers=False``).
+        strict_hosts: Answer ``421`` to a request for a hostname that is none
+            of the base URLs', or without one, instead of serving it from the
+            canonical identity; see
+            :class:`~fastmcp_seaworthy.host_router.HostRouter`.
 
     Raises:
         ValueError: If ``base_urls`` is empty, an entry has no hostname, two
@@ -427,7 +432,10 @@ def build_host_router(
         for base_url in base_urls
     }
     return HostRouter(
-        apps, canonical_base_url=base_urls[0], trusted_proxies=trusted_proxies
+        apps,
+        canonical_base_url=base_urls[0],
+        trusted_proxies=trusted_proxies,
+        strict_hosts=strict_hosts,
     )
 
 
@@ -454,6 +462,7 @@ async def serve_http(
     session_idle_timeout: float | Literal["auto"] | None = None,
     max_request_body_size: int | None = None,
     trusted_proxies: str | Sequence[str] | None = None,
+    strict_hosts: bool = False,
     wrap_app: AppWrapper | None = None,
 ) -> None:
     """Serve ``server`` under every base URL until uvicorn stops.
@@ -511,6 +520,14 @@ async def serve_http(
             handling is turned off, since it runs before the router and
             replaces the peer's address. ``None`` leaves everything as
             uvicorn's defaults have it.
+        strict_hosts: Publish the server under its base URLs' hostnames only:
+            a request for any other hostname, or without one, gets ``421``
+            from the router instead of the canonical identity. That covers
+            ``localhost`` and the server's own address, which FastMCP's
+            Host/Origin guard always admits. With a trusted proxy, the
+            forwarded host is the one judged. Health probes addressing the
+            pod IP then need their routes in ``wrap_app``, in front of the
+            router. Off by default.
         wrap_app: Puts a layer of the caller's in front of host routing:
             called once with the router, it returns the ASGI app that is
             served in its place. That app receives every ``http`` and
@@ -578,6 +595,7 @@ async def serve_http(
             session_idle_timeout=session_idle_timeout,
             max_request_body_size=max_request_body_size,
             trusted_proxies=trusted_proxies,
+            strict_hosts=strict_hosts,
         )
         app = _wrapped(router, wrap_app)
 

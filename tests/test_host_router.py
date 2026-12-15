@@ -576,3 +576,166 @@ async def test_lifespan_is_unchanged_by_trusted_proxies():
 
     assert sent == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
     assert primary.events == alias.events == ["startup", "shutdown"]
+
+
+# ---------------------------------------------------------------------------
+# Strict hosts
+# ---------------------------------------------------------------------------
+
+
+async def refused_by(router, scope):
+    """The response the router itself sends for ``scope``."""
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await router(scope, noop_receive, send)
+    return sent
+
+
+@pytest.mark.parametrize(
+    ("host", "served_by"),
+    [("mcp.example.io", "primary"), ("MCP.Example.com:443", "alias")],
+)
+async def test_strict_hosts_serve_the_configured_hostnames(host, served_by):
+    router, primary, alias = two_hosts(strict_hosts=True)
+
+    await router(http_scope(host), noop_receive, noop_send)
+
+    assert [app.name for app in (primary, alias) if app.calls] == [served_by]
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "other.example.net",
+        "localhost:8000",
+        "127.0.0.1",
+        "[::1]",
+        "10.0.0.9:8080",
+        None,
+        "",
+    ],
+)
+async def test_strict_hosts_refuse_any_other_host_and_none(host):
+    """Also the loopback names and the server's own address, which FastMCP's
+    guard admits whatever its allowed_hosts say."""
+    router, primary, alias = two_hosts(strict_hosts=True)
+    scope = http_scope(host)
+    scope["server"] = ("10.0.0.9", 8080)
+
+    start, body = await refused_by(router, scope)
+
+    assert primary.calls == alias.calls == []
+    assert start["type"] == "http.response.start"
+    assert start["status"] == 421
+    assert dict(start["headers"])[b"content-type"] == b"text/plain; charset=utf-8"
+    assert body == {"type": "http.response.body", "body": b"Misdirected Request"}
+
+
+async def test_the_refusal_does_not_repeat_the_host_asked_for():
+    router, _, _ = two_hosts(strict_hosts=True)
+
+    start, body = await refused_by(router, http_scope("attacker.example"))
+
+    assert b"attacker" not in body["body"]
+    assert not any(b"attacker" in value for _, value in start["headers"])
+
+
+async def test_the_refusal_is_logged_at_debug_level_only(caplog):
+    router, _, _ = two_hosts(strict_hosts=True)
+
+    with caplog.at_level("DEBUG", logger="fastmcp_seaworthy.host_router"):
+        await refused_by(router, http_scope("other.example.net"))
+
+    assert [record.levelname for record in caplog.records] == ["DEBUG"]
+
+
+async def test_strict_hosts_judge_the_forwarded_host_of_a_trusted_proxy():
+    router, primary, alias = two_hosts(strict_hosts=True, trusted_proxies=[PROXY])
+
+    # Host is the pod IP, unknown; the forwarded host is configured.
+    await router(proxied_scope(PROXY, host="mcp.example.com"), noop_receive, noop_send)
+    assert primary.calls == []
+    assert len(alias.calls) == 1
+
+    # A configured Host does not help a forwarded host that is not.
+    start, _ = await refused_by(
+        router,
+        proxied_scope(PROXY, host_header="mcp.example.com", host="other.example.net"),
+    )
+    assert start["status"] == 421
+    assert len(alias.calls) == 1
+
+
+async def test_strict_hosts_ignore_the_forwarded_host_of_an_untrusted_peer():
+    router, primary, alias = two_hosts(strict_hosts=True, trusted_proxies=[PROXY])
+
+    start, _ = await refused_by(
+        router, proxied_scope("198.51.100.9", host="mcp.example.com")
+    )
+
+    assert start["status"] == 421
+    assert primary.calls == alias.calls == []
+
+
+async def test_a_strict_router_denies_a_websocket_handshake_with_421():
+    router, primary, _ = two_hosts(strict_hosts=True)
+    scope = http_scope("other.example.net")
+    scope["type"] = "websocket"
+    scope["extensions"] = {"websocket.http.response": {}}
+
+    start, body = await refused_by(router, scope)
+
+    assert primary.calls == []
+    assert (start["type"], start["status"]) == ("websocket.http.response.start", 421)
+    assert body["type"] == "websocket.http.response.body"
+
+
+async def test_a_strict_router_closes_a_websocket_it_cannot_answer():
+    router, primary, _ = two_hosts(strict_hosts=True)
+    scope = http_scope("other.example.net")
+    scope["type"] = "websocket"
+
+    assert await refused_by(router, scope) == [
+        {"type": "websocket.close", "code": 1008}
+    ]
+    assert primary.calls == []
+
+
+async def test_a_local_base_url_makes_localhost_a_configured_host():
+    app = FakeApp("local")
+    router = HostRouter(
+        {"http://localhost:8000": app},
+        canonical_base_url="http://localhost:8000",
+        strict_hosts=True,
+    )
+
+    await router(http_scope("localhost:8000"), noop_receive, noop_send)
+
+    assert len(app.calls) == 1
+
+
+async def test_strict_hosts_leave_lifespan_alone():
+    router, primary, alias = two_hosts(strict_hosts=True)
+    messages = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+
+    async def receive():
+        return next(messages)
+
+    assert [m["type"] for m in await _lifespan_messages(router, receive)] == [
+        "lifespan.startup.complete",
+        "lifespan.shutdown.complete",
+    ]
+    assert primary.events == alias.events == ["startup", "shutdown"]
+
+
+async def _lifespan_messages(router, receive):
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await router({"type": "lifespan"}, receive, send)
+    return sent

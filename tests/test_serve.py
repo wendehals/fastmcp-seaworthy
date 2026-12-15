@@ -726,3 +726,59 @@ class TestTrustedProxies:
             )
 
         assert response.json()["resource"] == f"{identity}/mcp"
+
+
+class TestStrictHosts:
+    async def test_the_option_reaches_the_router(self):
+        with (
+            patch.object(serve, "create_streamable_http_app"),
+            patch.object(serve, "HostRouter") as router_cls,
+            patch.object(serve, "uvicorn") as uvicorn_mod,
+        ):
+            uvicorn_mod.Server.return_value.serve = AsyncMock()
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY],
+                lambda _: None,
+                show_banner=False,
+                strict_hosts=True,
+            )
+            assert router_cls.call_args.kwargs["strict_hosts"] is True
+
+            await serve.serve_http(
+                _fake_server(), [PRIMARY], lambda _: None, show_banner=False
+            )
+            assert router_cls.call_args.kwargs["strict_hosts"] is False
+
+    async def test_localhost_is_refused_although_the_guard_would_admit_it(self):
+        async def asked_at_localhost(**kwargs):
+            server = FastMCP(name="s")
+            app = await _served_app(server, [PRIMARY, ALIAS], **GUARDED, **kwargs)
+            async with server._lifespan_manager(), running(app):
+                return await _post_mcp(app, "localhost", _initialize_body())
+
+        assert (await asked_at_localhost()).status_code == 200
+        assert (await asked_at_localhost(strict_hosts=True)).status_code == 421
+
+    async def test_a_health_route_in_the_wrapper_still_answers_the_pod_ip(self):
+        """The recommended setup on Kubernetes: strict hosts, and the probes
+        answered in front of the router."""
+
+        def with_livez(app):
+            async def outer(scope, receive, send):
+                if scope["type"] == "http" and scope["path"] == "/livez":
+                    await send(
+                        {"type": "http.response.start", "status": 200, "headers": []}
+                    )
+                    await send({"type": "http.response.body", "body": b"alive"})
+                    return
+                await app(scope, receive, send)
+
+            return outer
+
+        app = await _served_app(
+            FastMCP(name="s"), [PRIMARY], strict_hosts=True, wrap_app=with_livez
+        )
+
+        assert (await _get(app, "/livez", "10.0.0.7")).status_code == 200
+        assert (await _get(app, "/mcp", "10.0.0.7")).status_code == 421

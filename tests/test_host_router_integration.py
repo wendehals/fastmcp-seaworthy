@@ -361,3 +361,61 @@ async def test_the_guard_judges_the_forwarded_host():
     response = await _get_forwarded(router, "mcp.example.io", "other.example.net")
 
     assert response.status_code == 421
+
+
+# ---------------------------------------------------------------------------
+# Strict hosts
+# ---------------------------------------------------------------------------
+
+
+def _strict(**kwargs):
+    return build_host_router(
+        FastMCP(name="test-server"), [PRIMARY, ALIAS], _auth, **kwargs
+    )
+
+
+@pytest.mark.asyncio
+async def test_strict_hosts_serve_only_the_configured_hostnames():
+    router = _strict(strict_hosts=True)
+
+    for host, base_url in (("mcp.example.io", PRIMARY), ("mcp.example.com:443", ALIAS)):
+        assert (await _get(router, PRM_PATH, host)).json()["resource"] == (
+            f"{base_url}/mcp"
+        )
+    for host in (
+        "other.example.net",
+        "localhost:8000",
+        "127.0.0.1",
+        "[::1]",
+        "10.0.1.7",
+    ):
+        refused = await _get(router, PRM_PATH, host)
+        assert refused.status_code == 421, host
+        assert refused.text == "Misdirected Request"
+
+
+@pytest.mark.asyncio
+async def test_strict_hosts_close_what_the_guard_leaves_open():
+    """FastMCP's guard admits the loopback names whatever allowed_hosts say,
+    which reaches the canonical identity; the strict router refuses first."""
+    guarded = {
+        "host_origin_protection": True,
+        "allowed_hosts": ["mcp.example.io", "mcp.example.com"],
+    }
+
+    admitted = await _get(_strict(**guarded), PRM_PATH, "localhost")
+    assert admitted.status_code == 200
+    assert admitted.json()["resource"] == f"{PRIMARY}/mcp"
+
+    refused = await _get(_strict(strict_hosts=True, **guarded), PRM_PATH, "localhost")
+    assert refused.status_code == 421
+
+
+@pytest.mark.asyncio
+async def test_strict_hosts_serve_the_forwarded_host_of_a_trusted_proxy():
+    router = _strict(strict_hosts=True, trusted_proxies=[ASGI_PEER])
+
+    served = await _get_forwarded(router, "10.0.0.7:8080", "mcp.example.com")
+    assert served.json()["resource"] == f"{ALIAS}/mcp"
+    refused = await _get_forwarded(router, "mcp.example.com", "other.example.net")
+    assert refused.status_code == 421

@@ -210,6 +210,33 @@ class _TrustedProxies:
         return "*" if self.always else list(self.entries)
 
 
+_MISDIRECTED_BODY = b"Misdirected Request"
+_MISDIRECTED_HEADERS = [
+    (b"content-type", b"text/plain; charset=utf-8"),
+    (b"content-length", str(len(_MISDIRECTED_BODY)).encode()),
+]
+
+
+async def _misdirected(scope: Scope, send: Send) -> None:
+    """Answer ``421 Misdirected Request``, without repeating the host asked for.
+
+    A WebSocket handshake gets the same response where the server supports
+    denying one with a response, and a plain denial, which the server turns
+    into ``403``, where it does not.
+    """
+    if scope["type"] == "websocket":
+        if "websocket.http.response" not in scope.get("extensions", {}):
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        prefix = "websocket.http.response"
+    else:
+        prefix = "http.response"
+    await send(
+        {"type": f"{prefix}.start", "status": 421, "headers": _MISDIRECTED_HEADERS}
+    )
+    await send({"type": f"{prefix}.body", "body": _MISDIRECTED_BODY})
+
+
 class HostRouter:
     """ASGI app dispatching to per-hostname child apps.
 
@@ -237,6 +264,18 @@ class HostRouter:
             :func:`~fastmcp_seaworthy.serve.serve_http` does: it runs before
             the router and replaces the peer's address with the forwarded
             one, after which nobody can tell who sent the headers.
+        strict_hosts: Refuse instead of falling back. A request whose host --
+            the forwarded host from a trusted proxy, else its ``Host`` -- is
+            none of the base URLs' hostnames, or that has none at all, gets
+            ``421 Misdirected Request`` from the router and reaches no child.
+            That includes ``localhost``, ``127.0.0.1``, ``::1`` and the
+            server's own address, which FastMCP's Host/Origin guard admits
+            whatever its ``allowed_hosts`` say, so a request through a
+            port-forward or from a DNS-rebinding page cannot reach the
+            canonical identity. A WebSocket handshake is refused likewise.
+            Health probes that address the pod IP must then be answered in
+            front of the router, by a layer around it
+            (``serve_http(wrap_app=...)``). Off by default.
 
     Raises:
         ValueError: If ``apps`` is empty, if two base URLs share a hostname
@@ -251,6 +290,7 @@ class HostRouter:
         canonical_base_url: str,
         *,
         trusted_proxies: str | Sequence[str] | None = None,
+        strict_hosts: bool = False,
     ) -> None:
         if not apps:
             raise ValueError("HostRouter requires at least one app")
@@ -273,6 +313,7 @@ class HostRouter:
 
         self._canonical = apps[canonical_base_url]
         self._canonical_host = host_of(canonical_base_url)
+        self._strict_hosts = strict_hosts
 
         self._trusted = (
             None if trusted_proxies is None else _TrustedProxies(trusted_proxies)
@@ -315,6 +356,10 @@ class HostRouter:
                     (b"host", forwarded.encode("latin-1")),
                     *(header for header in scope["headers"] if header[0] != b"host"),
                 ]
+        if self._strict_hosts and (host is None or host not in self._by_host):
+            logger.debug("refusing a request for unconfigured Host %r", host)
+            await _misdirected(scope, send)
+            return
         if host is not None and host not in self._by_host:
             # Not an error: probes, load-balancer health checks and scanners all
             # arrive this way. Serving them from the canonical identity keeps
