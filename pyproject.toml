@@ -1,3 +1,7 @@
+# Modified in the fork github.com/wendehals/fastmcp-seaworthy (Apache-2.0,
+# section 4(b)): [tool.uv-dynamic-versioning] keeps a tag's local version
+# label, so the fork's releases carry one. See FORK.md.
+
 [project]
 name = "fastmcp-seaworthy"
 dynamic = ["version"]
@@ -122,6 +126,10 @@ build-backend = "hatchling.build"
 enable = true
 vcs = "git"
 style = "pep440"
+# Keep the part of a tag after "+" as the PEP 440 local version label:
+# v0.3.0+fork.1 builds 0.3.0+fork.1. Tags without "+" build the same version as
+# before. Changed in the fork, see the notice at the top of this file.
+tagged-metadata = true
 
 [tool.hatch.version]
 source = "uv-dynamic-versioning"
