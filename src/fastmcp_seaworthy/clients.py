@@ -552,9 +552,14 @@ class ClientAllowlist:
         """
         env = os.environ if environ is None else environ
         found = Violations()
-        # Refused DCR_* values leave the default policy in place, so the
-        # entries are still checked.
-        registration = DynamicClientRegistration()
+        # Refused DCR_* values leave the default limits in place, so the
+        # entries are still checked -- with DCR_ENABLED as it was set, or its
+        # conflict with ALLOWED_CLIENT_IDS would go unreported.
+        try:
+            enabled = _parse_mode(env.get("DCR_ENABLED"))
+        except SettingsError:
+            enabled = None
+        registration = DynamicClientRegistration(enabled=enabled)
         with found.collect():
             registration = DynamicClientRegistration.from_env(env)
         return found.finish(

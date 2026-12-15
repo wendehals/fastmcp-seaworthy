@@ -25,6 +25,7 @@ from starlette.applications import Starlette
 from fastmcp_seaworthy import (
     ClientAllowlist,
     DynamicClientRegistration,
+    SettingsError,
     build_host_router,
     shorten_client_id,
 )
@@ -647,6 +648,22 @@ class TestAllowlistAndRegistrationCombinations:
             ClientAllowlist.from_env(
                 {"ALLOWED_CLIENT_IDS": CLAUDE, "DCR_ENABLED": "true"}
             )
+
+    def test_the_conflict_is_reported_next_to_another_refused_dcr_value(self):
+        with pytest.raises(SettingsError) as refused:
+            ClientAllowlist.from_env(
+                {
+                    "ALLOWED_CLIENT_IDS": CLAUDE,
+                    "DCR_ENABLED": "true",
+                    "DCR_MAX_REGISTRATIONS": "many",
+                }
+            )
+
+        assert [violation.name for violation in refused.value.violations] == [
+            "DCR_ENABLED",
+            "DCR_MAX_REGISTRATIONS",
+        ]
+        assert "together with ALLOWED_CLIENT_IDS" in str(refused.value)
 
     @pytest.mark.parametrize(
         ("allowlist", "expected"),
