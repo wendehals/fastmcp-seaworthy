@@ -251,7 +251,12 @@ or with a query, fragment, credentials or dot segment — fail at startup.
 A `client_id` that matches no entry is refused with an OAuth error and a
 warning in the log, before anything else happens. The warning names the
 `client_id` by a hash, and for an `https://` URL its host, never in full:
-anyone can send any `client_id`, so it is attacker-chosen text. The token endpoint looks
+anyone can send any `client_id`, so it is attacker-chosen text. The form is
+`sha256:` and the first 16 hex digits of the SHA-256 of the `client_id`,
+followed by ` under https://<host>/` for an `https://` client ID, for example
+`sha256:0123456789abcdef under https://claude.ai/`. `shorten_client_id` returns
+it, so a server that writes records of its own about OAuth clients can name
+them the same way; the format is stable API. The token endpoint looks
 clients up the same way, so removing an entry stops that client from
 refreshing its tokens, not only from signing in again. Access tokens already
 issued stay valid until they expire.
@@ -896,6 +901,7 @@ URL that is not among them.
 | `check_distinct_hosts(base_urls)` | Raises `ValueError` for an entry without a hostname or two entries sharing one |
 | `host_of(base_url)` | Returns the lower-cased, port-less hostname of a base URL |
 | `storage_encryption_key(jwt_signing_key)` | Derives the store's Fernet key from a signing key, as FastMCP does |
+| `shorten_client_id(client_id)` | Returns the form a `client_id` is logged in: `sha256:` and the first 16 hex digits of its SHA-256, followed by ` under https://<host>/` for an `https://` client ID with a plain ASCII host. The format is stable; see [Limiting which clients connect](#limiting-which-clients-connect) |
 
 ## Contributing
 

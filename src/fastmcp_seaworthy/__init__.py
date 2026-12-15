@@ -15,7 +15,7 @@
   underneath :mod:`~fastmcp_seaworthy.serve`.
 """
 
-from .clients import ClientAllowlist, DynamicClientRegistration
+from .clients import ClientAllowlist, DynamicClientRegistration, shorten_client_id
 from .hardening import OAuthHardening
 from .host_router import HostRouter, check_distinct_hosts, host_of, split_base_urls
 from .serve import AuthFactory, build_host_router, serve_http
@@ -48,6 +48,7 @@ __all__ = [
     "check_distinct_hosts",
     "host_of",
     "serve_http",
+    "shorten_client_id",
     "split_base_urls",
     "storage_encryption_key",
 ]

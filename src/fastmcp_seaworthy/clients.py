@@ -85,21 +85,39 @@ _DAY = 24 * 60 * 60
 _HOSTNAME = re.compile(r"[a-z0-9.-]{1,253}")
 
 
-def _redact(client_id: str) -> str:
-    """Name a refused ``client_id`` in the log without writing it out in full.
+def shorten_client_id(client_id: str) -> str:
+    """Name a ``client_id`` in a log or a record without writing it out in full.
 
-    Anyone can send any ``client_id``, so a refused one is attacker-chosen
-    text: logging it verbatim would let it flood or forge log lines. The hash
-    still tells repeated attempts apart and matches a value an operator
-    already has; for an ``https://`` URL the host says which publisher it
-    claims to be.
+    The result is ``sha256:`` followed by the first 16 hex digits, lower-case,
+    of the SHA-256 of the UTF-8 encoded ``client_id``. For a ``client_id``
+    that starts with ``https://`` (in any case) and whose host consists of
+    ASCII letters, digits, ``.`` and ``-`` only, `` under https://<host>/``
+    follows, with the host in lower case and without port::
+
+        sha256:0123456789abcdef
+        sha256:0123456789abcdef under https://claude.ai/
+
+    This is the form :class:`ClientAllowlist` logs a refused client in. A
+    server that writes records of its own about OAuth clients, such as an
+    access log, should name them with this function, so an operator can match
+    its lines with this library's. The format is part of the public API:
+    changing it is a breaking change.
+
+    Why not the ``client_id`` itself: anyone can send any ``client_id``, so it
+    is attacker-chosen text, and writing it out verbatim would let it flood or
+    forge log lines. The hash still tells repeated attempts apart and matches
+    a value an operator already has; for an ``https://`` URL the host says
+    which publisher the client claims to be.
     """
-    redacted = f"sha256:{digest(client_id, 16)}"
+    shortened = f"sha256:{digest(client_id, 16)}"
     if client_id[:8].lower() == "https://":
-        host = urlsplit(client_id).hostname
+        try:
+            host = urlsplit(client_id).hostname
+        except ValueError:  # e.g. an unbalanced IPv6 bracket
+            host = None
         if host and _HOSTNAME.fullmatch(host):
-            redacted += f" under https://{host}/"
-    return redacted
+            shortened += f" under https://{host}/"
+    return shortened
 
 
 def _check_entry(position: int, entry: str) -> None:
@@ -671,7 +689,7 @@ class ClientAllowlist:
             if not self.allows(client_id):
                 logger.warning(
                     "Refused OAuth client %s: not allowed by ALLOWED_CLIENT_IDS",
-                    _redact(client_id),
+                    shorten_client_id(client_id),
                 )
                 return None
             client = await lookup(client_id)
@@ -679,7 +697,7 @@ class ClientAllowlist:
                 logger.warning(
                     "Refused OAuth client %s: registered through dynamic client "
                     "registration, which DCR_ENABLED=false turns off",
-                    _redact(client_id),
+                    shorten_client_id(client_id),
                 )
                 return None
             if (
@@ -774,7 +792,7 @@ class ClientAllowlist:
                 # the client them. The registration then expires as unused.
                 logger.warning(
                     "Could not keep the registration of OAuth client %s",
-                    _redact(client_id),
+                    shorten_client_id(client_id),
                     exc_info=True,
                 )
 

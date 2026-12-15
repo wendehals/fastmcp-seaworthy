@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import re
 from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
 
@@ -24,6 +26,7 @@ from fastmcp_seaworthy import (
     ClientAllowlist,
     DynamicClientRegistration,
     build_host_router,
+    shorten_client_id,
 )
 from fastmcp_seaworthy import _limits as limits_module
 
@@ -271,7 +274,9 @@ class TestApply:
         # Attacker-chosen text: logged as a hash and its host, never in full.
         assert UNLISTED not in caplog.text
         assert "client.example.net" in caplog.text
-        assert "sha256:" in caplog.text
+        # In the public shortened form, so other records can be matched to it.
+        assert shorten_client_id(UNLISTED) in caplog.text
+        assert shorten_client_id("https://claude.ai.attacker.example/c") in caplog.text
 
     async def test_listed_cimd_client_is_fetched(self):
         provider = ClientAllowlist(("https://claude.ai/",)).apply(make_provider())
@@ -932,3 +937,58 @@ class TestUnusedRegistrationExpiry:
         _, ttl = await store.ttl(key="dcr-client", collection=CLIENTS_COLLECTION)
         assert ttl is not None
         assert ttl <= 600
+
+
+class TestShortenClientId:
+    """The shortened form is public API: other packages name clients with it."""
+
+    FORM = re.compile(r"sha256:[0-9a-f]{16}")
+
+    @pytest.mark.parametrize(
+        "client_id",
+        [
+            "",
+            "my-client",
+            "http://client.example.com/metadata",
+            "https://",
+            "https://b\u00fccher.example/metadata",
+            "https://under_score.example.com/metadata",
+            "https://[::1/metadata",
+            "line one\nline two\r\x00\x1b[31m",
+            "x" * 100_000,
+        ],
+    )
+    def test_only_the_hash_without_a_usable_https_host(self, client_id: str):
+        assert self.FORM.fullmatch(shorten_client_id(client_id))
+
+    def test_the_hash_is_the_start_of_the_sha256_of_the_utf8_client_id(self):
+        expected = hashlib.sha256(b"my-client").hexdigest()[:16]
+        assert shorten_client_id("my-client") == f"sha256:{expected}"
+
+    @pytest.mark.parametrize(
+        ("client_id", "host"),
+        [
+            ("https://claude.ai/oauth/mcp-oauth-client-metadata", "claude.ai"),
+            ("HTTPS://Client.Example.COM:8443/metadata", "client.example.com"),
+            ("https://xn--bcher-kva.example/metadata", "xn--bcher-kva.example"),
+        ],
+    )
+    def test_an_https_client_id_also_names_its_host(self, client_id: str, host: str):
+        shortened = shorten_client_id(client_id)
+        hashed, separator, rest = shortened.partition(" under ")
+        assert self.FORM.fullmatch(hashed)
+        assert separator
+        assert rest == f"https://{host}/"
+
+    def test_different_client_ids_are_told_apart(self):
+        assert shorten_client_id("a") != shorten_client_id("b")
+        assert shorten_client_id("a") == shorten_client_id("a")
+
+    def test_the_result_is_one_printable_line(self):
+        shortened = shorten_client_id("https://client.example.com/\nforged line")
+        assert shortened.isprintable()
+
+    def test_it_is_exported_from_the_package(self):
+        import fastmcp_seaworthy
+
+        assert fastmcp_seaworthy.shorten_client_id is shorten_client_id
