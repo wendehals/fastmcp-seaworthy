@@ -43,6 +43,17 @@ Returning ``None`` serves that hostname unauthenticated.
 """
 
 
+def _check_max_request_body_size(value: object) -> None:
+    """Refuse a body limit that is not a positive whole number."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(
+            "max_request_body_size must be a whole number of 1 or more, or None "
+            f"for FastMCP's default -- got {value!r}"
+        )
+
+
 def build_host_router(
     server: FastMCP,
     base_urls: Sequence[str],
@@ -57,6 +68,7 @@ def build_host_router(
     allowed_hosts: Sequence[str] | None = None,
     allowed_origins: Sequence[str] | None = None,
     session_idle_timeout: float | Literal["auto"] | None = None,
+    max_request_body_size: int | None = None,
 ) -> HostRouter:
     """Build one streamable-HTTP app per base URL over ``server``, routed on ``Host``.
 
@@ -96,13 +108,24 @@ def build_host_router(
         allowed_origins: Defaults to FastMCP's ``http_allowed_origins`` setting.
         session_idle_timeout: Defaults to FastMCP's
             ``http_session_idle_timeout`` setting.
+        max_request_body_size: Largest request body, in bytes, the MCP
+            endpoint accepts; a larger one gets ``413`` before the transport
+            reads the rest of it. One value for every hostname's endpoint.
+            ``None`` keeps FastMCP's default (the MCP SDK's 4 MiB); ``0`` is
+            refused rather than read as "no limit". Not to be confused with
+            :attr:`OAuthHardening.max_request_body_bytes
+            <fastmcp_seaworthy.hardening.OAuthHardening.max_request_body_bytes>`
+            (``OAUTH_MAX_REQUEST_BODY_BYTES``), which limits the OAuth routes
+            and nothing else.
 
     Raises:
-        ValueError: If ``base_urls`` is empty, an entry has no hostname, or two
-            entries share one.
+        ValueError: If ``base_urls`` is empty, an entry has no hostname, two
+            entries share one, or ``max_request_body_size`` is not a whole
+            number of 1 or more.
     """
     if not base_urls:
         raise ValueError("build_host_router requires at least one base URL")
+    _check_max_request_body_size(max_request_body_size)
     check_distinct_hosts(base_urls)
     mcp_path = path if path is not None else fastmcp.settings.streamable_http_path
     apps = {
@@ -144,6 +167,7 @@ def build_host_router(
                 if session_idle_timeout is not None
                 else fastmcp.settings.http_session_idle_timeout
             ),
+            max_request_body_size=max_request_body_size,
         )
         for base_url in base_urls
     }
@@ -171,6 +195,7 @@ async def serve_http(
     allowed_hosts: Sequence[str] | None = None,
     allowed_origins: Sequence[str] | None = None,
     session_idle_timeout: float | Literal["auto"] | None = None,
+    max_request_body_size: int | None = None,
 ) -> None:
     """Serve ``server`` under every base URL until uvicorn stops.
 
@@ -210,8 +235,15 @@ async def serve_http(
         allowed_hosts: See :func:`build_host_router`.
         allowed_origins: See :func:`build_host_router`.
         session_idle_timeout: See :func:`build_host_router`.
+        max_request_body_size: See :func:`build_host_router`.
+
+    Raises:
+        ValueError: For an argument :func:`build_host_router` refuses, before
+            the store is opened and before uvicorn starts.
     """
     from fastmcp.utilities.cli import log_server_banner
+
+    _check_max_request_body_size(max_request_body_size)
 
     if stateless is not None and stateless_http is None:
         stateless_http = stateless
@@ -244,6 +276,7 @@ async def serve_http(
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
             session_idle_timeout=session_idle_timeout,
+            max_request_body_size=max_request_body_size,
         )
 
         if show_banner:

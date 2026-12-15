@@ -9,6 +9,7 @@ whole design exists to prevent.
 """
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import httpx2
@@ -18,6 +19,7 @@ from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
 from fastmcp.server.http import create_streamable_http_app
 
 from fastmcp_seaworthy.host_router import HostRouter
+from fastmcp_seaworthy.serve import build_host_router
 
 PRIMARY = "https://mcp.example.io"
 ALIAS = "https://mcp.example.com"
@@ -241,3 +243,56 @@ async def _initialize_on_every_host(router):
 
         assert response.status_code == 200, (host, response.text)
         assert response.headers.get("mcp-session-id"), host
+
+
+# ---------------------------------------------------------------------------
+# Request body limit
+# ---------------------------------------------------------------------------
+
+
+async def _post_mcp(app, host: str, body: bytes):
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        return await client.post(
+            "/mcp",
+            headers={
+                "Host": host,
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
+            content=body,
+        )
+
+
+def _initialize_body(padding: int = 0) -> bytes:
+    """An ``initialize`` request, padded to carry at least ``padding`` bytes."""
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test" + "x" * padding, "version": "1"},
+            },
+        }
+    ).encode()
+
+
+@pytest.mark.asyncio
+async def test_the_body_limit_applies_on_every_hostname():
+    server = FastMCP(name="test-server")
+    router = build_host_router(
+        server, [PRIMARY, ALIAS], lambda _: None, max_request_body_size=1024
+    )
+    small, large = _initialize_body(), _initialize_body(padding=2048)
+    assert len(small) <= 512
+    assert len(large) > 2048
+
+    async with server._lifespan_manager(), running(router):
+        for host in ("mcp.example.io", "mcp.example.com"):
+            assert (await _post_mcp(router, host, large)).status_code == 413, host
+            served = await _post_mcp(router, host, small)
+            assert served.status_code == 200, (host, served.text)

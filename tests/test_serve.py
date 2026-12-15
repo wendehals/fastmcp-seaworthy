@@ -93,6 +93,35 @@ class TestBuildHostRouter:
             assert call.kwargs["stateless_http"] is True
             assert call.kwargs["allowed_hosts"] == ["mcp.example.io", "mcp.example.com"]
 
+    def test_the_body_limit_reaches_every_app(self):
+        with patch.object(serve, "create_streamable_http_app") as create_app:
+            serve.build_host_router(
+                FastMCP(name="s"),
+                [PRIMARY, ALIAS],
+                lambda _: None,
+                max_request_body_size=1024,
+            )
+
+        assert [
+            call.kwargs["max_request_body_size"] for call in create_app.call_args_list
+        ] == [1024, 1024]
+
+    def test_without_a_body_limit_fastmcp_keeps_its_default(self):
+        """``None`` is handed on, not a number of this package's choosing."""
+        with patch.object(serve, "create_streamable_http_app") as create_app:
+            serve.build_host_router(FastMCP(name="s"), [PRIMARY], lambda _: None)
+
+        assert create_app.call_args.kwargs["max_request_body_size"] is None
+
+    @pytest.mark.parametrize("value", [0, -1, True, 1.5, "1024"])
+    def test_rejects_a_body_limit_that_is_not_a_positive_whole_number(self, value):
+        auth_for = MagicMock(return_value=None)
+        with pytest.raises(ValueError, match="max_request_body_size"):
+            serve.build_host_router(
+                FastMCP(name="s"), [PRIMARY], auth_for, max_request_body_size=value
+            )
+        auth_for.assert_not_called()
+
 
 class TestServeHttp:
     """The store is opened once per process, before any provider exists, and
@@ -257,3 +286,37 @@ class TestServeHttp:
             )
 
         assert build_router.call_args.kwargs["stateless_http"] is True
+
+    async def test_the_body_limit_is_passed_on(self):
+        with (
+            patch.object(serve, "build_host_router") as build_router,
+            patch.object(serve, "uvicorn") as uvicorn_mod,
+        ):
+            uvicorn_mod.Server.return_value.serve = AsyncMock()
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY],
+                lambda _: None,
+                show_banner=False,
+                max_request_body_size=1024,
+            )
+
+        assert build_router.call_args.kwargs["max_request_body_size"] == 1024
+
+    async def test_an_invalid_body_limit_is_refused_before_anything_starts(self):
+        events: list[str] = []
+        with (
+            patch.object(serve, "uvicorn") as uvicorn_mod,
+            pytest.raises(ValueError, match="max_request_body_size"),
+        ):
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY],
+                lambda _: None,
+                client_storage=_storage(events),
+                show_banner=False,
+                max_request_body_size=0,
+            )
+
+        assert events == []
+        uvicorn_mod.Server.assert_not_called()

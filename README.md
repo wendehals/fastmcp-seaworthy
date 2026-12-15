@@ -741,7 +741,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 
 ### `serve_http`
 
-`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None)`
+`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None)`
 — serves `server` under every base URL until uvicorn stops. Mirrors
 `FastMCP.run_http_async`: unset keywords fall back to FastMCP's settings, so
 `FASTMCP_*` environment variables keep working.
@@ -752,17 +752,20 @@ Entries without an expiry, such as DCR client registrations, are kept.
 | `base_urls` | `Sequence[str]` | Public base URLs, canonical first |
 | `auth_for` | `Callable[[str], AuthProvider \| None]` | Builds the provider for one base URL |
 | `client_storage` | `ClientStorage \| None` | Opened before any provider is built, closed once uvicorn stops |
+| `max_request_body_size` | `int \| None` | Largest request body the MCP endpoint of every hostname accepts, in bytes; a larger one gets `413`. `None` keeps FastMCP's default (4 MiB). Independent of `OAUTH_MAX_REQUEST_BODY_BYTES`, which limits the OAuth routes |
 
-The remaining keywords are those of `FastMCP.run_http_async`. With
+The other keywords are those of `FastMCP.run_http_async`. With
 `host_origin_protection` enabled, `allowed_hosts` must list every public
 hostname, since one list applies to every identity's app.
 
 ### `build_host_router`
 
-`build_host_router(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None)`
+`build_host_router(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None)`
 — builds the `HostRouter` that `serve_http` serves, for callers that run the ASGI
 app themselves. Those callers hold `server._lifespan_manager()` open around it
 if the server lifespan must outlive the router, as `serve_http` does.
+`max_request_body_size` is the same limit as in `serve_http`; a value below 1
+or one that is not a whole number raises `ValueError`.
 
 ### `OAuthStateSettings`
 
