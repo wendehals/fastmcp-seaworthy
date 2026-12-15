@@ -21,7 +21,9 @@ from .host_router import HostRouter, check_distinct_hosts, host_of, split_base_u
 from .serve import (
     AppWrapper,
     AuthFactory,
+    ServeOutcome,
     ServingSettings,
+    ShutdownCallback,
     build_host_router,
     serve_http,
 )
@@ -48,8 +50,10 @@ __all__ = [
     "HostRouter",
     "OAuthHardening",
     "OAuthStateSettings",
+    "ServeOutcome",
     "ServingSettings",
     "SettingsError",
+    "ShutdownCallback",
     "StoreBackend",
     "UpstreamSettings",
     "VerificationUnavailableMiddleware",

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+import signal
+from contextlib import asynccontextmanager, contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
@@ -31,6 +32,21 @@ def _fake_server():
     server = MagicMock(name="server")
     server._lifespan_manager.side_effect = lambda: _noop_lifespan()
     return server
+
+
+@contextmanager
+def fake_uvicorn():
+    """uvicorn replaced by mocks: nothing is served, and what ``serve_http``
+    hands to ``Config`` and to its server class can be inspected."""
+    with (
+        patch.object(serve, "uvicorn") as uvicorn_mod,
+        patch.object(serve, "_Server") as server_cls,
+    ):
+        uvicorn_mod.Server = server_cls
+        server_cls.return_value.serve = AsyncMock()
+        server_cls.return_value.signal = None
+        server_cls.return_value.forced = False
+        yield uvicorn_mod
 
 
 def _storage(events: list[str]):
@@ -144,7 +160,7 @@ class TestServeHttp:
         with (
             patch.object(serve, "create_streamable_http_app"),
             patch.object(serve, "HostRouter"),
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
         ):
             uvicorn_mod.Server.return_value.serve = AsyncMock(
                 side_effect=lambda: events.append("serve")
@@ -165,7 +181,7 @@ class TestServeHttp:
         with (
             patch.object(serve, "create_streamable_http_app"),
             patch.object(serve, "HostRouter"),
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
             pytest.raises(OSError, match="address in use"),
         ):
             uvicorn_mod.Server.return_value.serve = AsyncMock(
@@ -190,7 +206,7 @@ class TestServeHttp:
         with (
             patch.object(serve, "create_streamable_http_app"),
             patch.object(serve, "HostRouter"),
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
             patch(
                 "fastmcp.utilities.cli.log_server_banner",
                 side_effect=lambda server: events.append("banner"),
@@ -215,7 +231,7 @@ class TestServeHttp:
         storage.close = AsyncMock()
         auth_for = MagicMock(return_value=None)
         with (
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
             pytest.raises(ValueError, match="Cannot use DynamoDB table"),
         ):
             await serve.serve_http(
@@ -245,7 +261,7 @@ class TestServeHttp:
         with (
             patch.object(serve, "create_streamable_http_app"),
             patch.object(serve, "HostRouter"),
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
         ):
             uvicorn_mod.Server.return_value.serve = AsyncMock(
                 side_effect=lambda: events.append("serve")
@@ -258,7 +274,7 @@ class TestServeHttp:
         with (
             patch.object(serve, "create_streamable_http_app"),
             patch.object(serve, "HostRouter") as router_cls,
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
         ):
             uvicorn_mod.Server.return_value.serve = AsyncMock()
             await serve.serve_http(
@@ -272,7 +288,7 @@ class TestServeHttp:
             )
 
         args, kwargs = uvicorn_mod.Config.call_args
-        assert args == (router_cls.return_value,)
+        assert args[0].app is router_cls.return_value
         assert kwargs["host"] == "127.0.0.1"
         assert kwargs["port"] == 9000
         assert kwargs["lifespan"] == "on"
@@ -281,7 +297,7 @@ class TestServeHttp:
     async def test_stateless_is_an_alias_for_stateless_http(self):
         with (
             patch.object(serve, "build_host_router") as build_router,
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
         ):
             uvicorn_mod.Server.return_value.serve = AsyncMock()
             await serve.serve_http(
@@ -297,7 +313,7 @@ class TestServeHttp:
     async def test_the_body_limit_is_passed_on(self):
         with (
             patch.object(serve, "build_host_router") as build_router,
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
         ):
             uvicorn_mod.Server.return_value.serve = AsyncMock()
             await serve.serve_http(
@@ -313,7 +329,7 @@ class TestServeHttp:
     async def test_an_invalid_body_limit_is_refused_before_anything_starts(self):
         events: list[str] = []
         with (
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
             pytest.raises(ValueError, match="max_request_body_size"),
         ):
             await serve.serve_http(
@@ -329,6 +345,23 @@ class TestServeHttp:
         uvicorn_mod.Server.assert_not_called()
 
 
+@contextmanager
+def harmless_signals():
+    """Termination signals that do nothing while no server handles them.
+
+    ``serve_http`` handles them only while it serves, and puts the previous
+    handlers back afterwards. A test that sends one a moment too late must
+    fail an assertion, not end the test run.
+    """
+    signals = [signal.SIGINT, signal.SIGTERM]
+    previous = {sig: signal.signal(sig, lambda *_: None) for sig in signals}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 @asynccontextmanager
 async def serving(server: FastMCP, base_urls, auth_for=lambda _: None, **kwargs):
     """Run ``serve_http`` for real, on a free loopback port, in a task.
@@ -339,13 +372,13 @@ async def serving(server: FastMCP, base_urls, auth_for=lambda _: None, **kwargs)
     """
     created: list[uvicorn.Server] = []
 
-    class CapturedServer(uvicorn.Server):
-        def __init__(self, config):
-            super().__init__(config)
+    class CapturedServer(serve._Server):
+        def __init__(self, config, **options):
+            super().__init__(config, **options)
             created.append(self)
 
     config = {"log_level": "warning", **kwargs.pop("uvicorn_config", {})}
-    with patch.object(serve.uvicorn, "Server", CapturedServer):
+    with patch.object(serve, "_Server", CapturedServer), harmless_signals():
         task = asyncio.create_task(
             serve.serve_http(
                 server,
@@ -374,12 +407,12 @@ async def serving(server: FastMCP, base_urls, auth_for=lambda _: None, **kwargs)
 
 async def _served_app(server: FastMCP, base_urls, **kwargs):
     """The app ``serve_http`` hands to uvicorn, without starting uvicorn."""
-    with patch.object(serve, "uvicorn") as uvicorn_mod:
+    with fake_uvicorn() as uvicorn_mod:
         uvicorn_mod.Server.return_value.serve = AsyncMock()
         await serve.serve_http(
             server, base_urls, lambda _: None, show_banner=False, **kwargs
         )
-    return uvicorn_mod.Config.call_args.args[0]
+    return uvicorn_mod.Config.call_args.args[0].app
 
 
 async def _get(app, path: str, host: str):
@@ -631,7 +664,7 @@ class TestTrustedProxies:
         with (
             patch.object(serve, "create_streamable_http_app"),
             patch.object(serve, "HostRouter") as router_cls,
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
         ):
             uvicorn_mod.Server.return_value.serve = AsyncMock()
             await serve.serve_http(
@@ -649,7 +682,7 @@ class TestTrustedProxies:
         with (
             patch.object(serve, "create_streamable_http_app"),
             patch.object(serve, "HostRouter") as router_cls,
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
         ):
             uvicorn_mod.Server.return_value.serve = AsyncMock()
             await serve.serve_http(
@@ -670,7 +703,7 @@ class TestTrustedProxies:
     async def test_two_places_deciding_trust_are_refused(self, uvicorn_config):
         events: list[str] = []
         with (
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
             pytest.raises(ValueError, match="trusted_proxies cannot be combined"),
         ):
             await serve.serve_http(
@@ -689,7 +722,7 @@ class TestTrustedProxies:
     async def test_an_entry_that_is_no_address_is_refused_before_anything_starts(self):
         auth_for = MagicMock(return_value=None)
         with (
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
             pytest.raises(ValueError, match="trusted_proxies entry"),
         ):
             await serve.serve_http(
@@ -733,7 +766,7 @@ class TestStrictHosts:
         with (
             patch.object(serve, "create_streamable_http_app"),
             patch.object(serve, "HostRouter") as router_cls,
-            patch.object(serve, "uvicorn") as uvicorn_mod,
+            fake_uvicorn() as uvicorn_mod,
         ):
             uvicorn_mod.Server.return_value.serve = AsyncMock()
             await serve.serve_http(
@@ -782,3 +815,298 @@ class TestStrictHosts:
 
         assert (await _get(app, "/livez", "10.0.0.7")).status_code == 200
         assert (await _get(app, "/mcp", "10.0.0.7")).status_code == 421
+
+
+MCP_HEADERS = {
+    "Accept": "application/json, text/event-stream",
+    "Content-Type": "application/json",
+}
+
+
+def _tool_call(name: str) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": {}},
+    }
+
+
+class Held:
+    """A server with a tool that blocks until the test releases it."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.server = FastMCP(name="s")
+
+        @self.server.tool()
+        async def hold() -> str:
+            self.entered.set()
+            await self.release.wait()
+            return "released"
+
+        @self.server.tool()
+        def ping() -> str:
+            return "pong"
+
+    @asynccontextmanager
+    async def serving(self, **kwargs):
+        """Stateless and answering in JSON: one request is one HTTP exchange,
+        with no event stream left open that would count as a request."""
+        async with serving(
+            self.server, [PRIMARY], stateless_http=True, json_response=True, **kwargs
+        ) as running_server:
+            yield running_server
+
+    async def call(self, url: str, tool: str) -> httpx2.Response:
+        async with httpx2.AsyncClient(base_url=url, timeout=30) as client:
+            return await client.post("/mcp", headers=MCP_HEADERS, json=_tool_call(tool))
+
+    async def held_call(self, url: str) -> asyncio.Task:
+        """Start a call of the blocking tool and wait until the tool runs."""
+        task = asyncio.create_task(self.call(url, "hold"))
+        await asyncio.wait_for(self.entered.wait(), timeout=30)
+        return task
+
+
+async def _until_refused(url: str) -> None:
+    """Return once the server no longer accepts connections."""
+    port = int(url.rsplit(":", 1)[1])
+    while True:
+        try:
+            _, writer = await asyncio.open_connection("127.0.0.1", port)
+        except OSError:
+            return
+        writer.close()
+        await asyncio.sleep(0.01)
+
+
+TERMINATION_SIGNALS = [signal.SIGTERM, signal.SIGINT]
+
+
+class TestGracefulShutdown:
+    """Driven by real signals and by a tool the test releases, never by time:
+    a delay or drain period is either far longer than the test or the thing
+    the test waits to end."""
+
+    @pytest.mark.parametrize("sig", TERMINATION_SIGNALS)
+    async def test_during_the_delay_new_requests_are_served(self, sig):
+        held = Held()
+        requested: list[int] = []
+        called = asyncio.Event()
+
+        def on_shutdown_requested(received: int) -> None:
+            requested.append(received)
+            called.set()
+
+        async with held.serving(
+            shutdown_delay=3600, on_shutdown_requested=on_shutdown_requested
+        ) as (url, _, task):
+            signal.raise_signal(sig)
+            await asyncio.wait_for(called.wait(), timeout=30)
+            assert requested == [sig]
+
+            served = await held.call(url, "ping")
+            assert served.status_code == 200
+            assert "pong" in served.text
+
+            signal.raise_signal(sig)
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(
+            signal=sig, cancelled_requests=0, forced=True
+        )
+
+    async def test_without_a_delay_the_listener_closes_and_requests_finish(self):
+        held = Held()
+        async with held.serving(drain_timeout=3600) as (url, _, task):
+            call = await held.held_call(url)
+
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.wait_for(_until_refused(url), timeout=30)
+            assert not call.done()
+
+            held.release.set()
+            response = await asyncio.wait_for(call, timeout=30)
+            assert response.status_code == 200
+            assert "released" in response.text
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(
+            signal=signal.SIGTERM, cancelled_requests=0, forced=False
+        )
+
+    async def test_a_request_outlasting_the_drain_period_is_cancelled_and_counted(
+        self, caplog
+    ):
+        held = Held()
+        with caplog.at_level("WARNING", logger="fastmcp_seaworthy.serve"):
+            async with held.serving(drain_timeout=0.05) as (url, _, task):
+                call = await held.held_call(url)
+
+                signal.raise_signal(signal.SIGTERM)
+                outcome = await asyncio.wait_for(task, timeout=30)
+                await asyncio.wait([call], timeout=30)
+
+        assert outcome == serve.ServeOutcome(
+            signal=signal.SIGTERM, cancelled_requests=1, forced=False
+        )
+        assert not held.release.is_set()
+        # Logged once, as a number: nothing of the request.
+        (record,) = [r for r in caplog.records if r.name == "fastmcp_seaworthy.serve"]
+        assert record.getMessage() == (
+            "Cancelled 1 request(s) still running at the end of the shutdown"
+        )
+
+    @pytest.mark.parametrize("first", TERMINATION_SIGNALS)
+    @pytest.mark.parametrize("second", TERMINATION_SIGNALS)
+    async def test_a_second_signal_during_the_drain_forces_the_end(self, first, second):
+        held = Held()
+        async with held.serving(drain_timeout=3600) as (url, _, task):
+            call = await held.held_call(url)
+
+            signal.raise_signal(first)
+            await asyncio.wait_for(_until_refused(url), timeout=30)
+            signal.raise_signal(second)
+            outcome = await asyncio.wait_for(task, timeout=30)
+            # Serving ended at once; the process would exit now and take the
+            # connection with it. Here the client is told to stop waiting.
+            call.cancel()
+            await asyncio.wait([call])
+
+        assert outcome == serve.ServeOutcome(
+            signal=first, cancelled_requests=1, forced=True
+        )
+
+    @pytest.mark.parametrize("first", TERMINATION_SIGNALS)
+    @pytest.mark.parametrize("second", TERMINATION_SIGNALS)
+    async def test_a_second_signal_during_the_delay_forces_the_end(self, first, second):
+        held = Held()
+        called = asyncio.Event()
+        async with held.serving(
+            shutdown_delay=3600, on_shutdown_requested=lambda _: called.set()
+        ) as (_, _, task):
+            signal.raise_signal(first)
+            await asyncio.wait_for(called.wait(), timeout=30)
+            signal.raise_signal(second)
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(signal=first, forced=True)
+
+    async def test_an_awaitable_callback_is_awaited_before_anything_closes(self):
+        held = Held()
+        entered, proceed = asyncio.Event(), asyncio.Event()
+
+        async def on_shutdown_requested(_: int) -> None:
+            entered.set()
+            await proceed.wait()
+
+        async with held.serving(on_shutdown_requested=on_shutdown_requested) as (
+            url,
+            _,
+            task,
+        ):
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.wait_for(entered.wait(), timeout=30)
+            # Still open: the callback has not returned.
+            assert (await held.call(url, "ping")).status_code == 200
+
+            proceed.set()
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(signal=signal.SIGTERM)
+
+    async def test_a_failing_callback_is_logged_and_the_shutdown_goes_on(self, caplog):
+        held = Held()
+
+        def on_shutdown_requested(_: int) -> None:
+            raise RuntimeError("readiness flag is stuck")
+
+        with caplog.at_level("ERROR", logger="fastmcp_seaworthy.serve"):
+            async with held.serving(on_shutdown_requested=on_shutdown_requested) as (
+                _,
+                _,
+                task,
+            ):
+                signal.raise_signal(signal.SIGTERM)
+                outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(signal=signal.SIGTERM)
+        assert "on_shutdown_requested failed" in caplog.text
+        assert "readiness flag is stuck" in caplog.text
+
+    async def test_stopping_without_a_signal_reports_none(self):
+        held = Held()
+        async with held.serving() as (_, server, task):
+            server.should_exit = True
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(
+            signal=None, cancelled_requests=0, forced=False
+        )
+
+    async def test_the_drain_period_reaches_uvicorn(self):
+        with (
+            patch.object(serve, "create_streamable_http_app"),
+            patch.object(serve, "HostRouter"),
+            fake_uvicorn() as uvicorn_mod,
+        ):
+            await serve.serve_http(
+                _fake_server(), [PRIMARY], lambda _: None, show_banner=False
+            )
+            assert uvicorn_mod.Config.call_args.kwargs["timeout_graceful_shutdown"] == 2
+
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY],
+                lambda _: None,
+                show_banner=False,
+                drain_timeout=25,
+                shutdown_delay=5,
+                on_shutdown_requested=print,
+            )
+            assert (
+                uvicorn_mod.Config.call_args.kwargs["timeout_graceful_shutdown"] == 25
+            )
+            assert uvicorn_mod.Server.call_args.kwargs == {
+                "on_shutdown_requested": print,
+                "shutdown_delay": 5,
+            }
+
+    @pytest.mark.parametrize(
+        ("kwargs", "named"),
+        [
+            ({"shutdown_delay": -1}, "shutdown_delay"),
+            ({"shutdown_delay": float("inf")}, "shutdown_delay"),
+            ({"shutdown_delay": True}, "shutdown_delay"),
+            ({"drain_timeout": 0}, "drain_timeout"),
+            ({"drain_timeout": float("nan")}, "drain_timeout"),
+            (
+                {
+                    "drain_timeout": 5,
+                    "uvicorn_config": {"timeout_graceful_shutdown": 9},
+                },
+                "drain_timeout cannot be combined with timeout_graceful_shutdown",
+            ),
+        ],
+    )
+    async def test_invalid_shutdown_arguments_are_refused_before_anything_starts(
+        self, kwargs, named
+    ):
+        events: list[str] = []
+        with (
+            fake_uvicorn() as uvicorn_mod,
+            pytest.raises(ValueError, match=named),
+        ):
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY],
+                lambda _: None,
+                client_storage=_storage(events),
+                show_banner=False,
+                **kwargs,
+            )
+
+        assert events == []
+        uvicorn_mod.Server.assert_not_called()

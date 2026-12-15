@@ -32,6 +32,7 @@ server that uses it.
   - [PostgreSQL table](#postgresql-table)
 - [API Reference](#api-reference)
   - [`serve_http`](#serve_http)
+  - [`ServeOutcome`](#serveoutcome)
   - [`build_host_router`](#build_host_router)
   - [`ServingSettings`](#servingsettings)
   - [`OAuthStateSettings`](#oauthstatesettings)
@@ -133,6 +134,8 @@ asyncio.run(
         host="0.0.0.0",
         port=8080,
         max_request_body_size=serving.max_request_body_bytes,
+        shutdown_delay=serving.shutdown_delay_seconds,
+        drain_timeout=serving.shutdown_drain_seconds,
     )
 )
 ```
@@ -194,6 +197,54 @@ served as before.
 Health probes that address the pod IP get `421` as well, so answer them in
 front of the router, as the next section shows. Strict hosts plus health
 routes in the wrapper is the recommended setup on Kubernetes.
+
+#### Shutting down
+
+On Kubernetes a pod that receives `SIGTERM` leaves the Service endpoints only
+a moment later, so a server that closes its listener at once refuses requests
+that are still being routed to it. `serve_http` shuts down in steps instead:
+
+1. The first `SIGTERM` or `SIGINT` calls `on_shutdown_requested(signal)`, the
+   place to make a readiness probe report "not ready". The listener stays open
+   and new requests are served for `shutdown_delay` seconds
+   (`SHUTDOWN_DELAY_SECONDS`).
+2. Then the listener closes, and the requests in flight get `drain_timeout`
+   seconds to finish (`SHUTDOWN_DRAIN_SECONDS`).
+3. Requests still running at the end of the drain period are cancelled. Their
+   number is logged once as a warning, without anything of the requests.
+4. A second signal at any point ends serving at once.
+
+```python
+import sys
+
+ready = True
+
+
+def not_ready(signal_number: int) -> None:
+    global ready
+    ready = False  # a /readyz route in wrap_app answers 503 from now on
+
+
+outcome = asyncio.run(
+    serve_http(
+        mcp,
+        base_urls,
+        auth_for,
+        on_shutdown_requested=not_ready,
+        shutdown_delay=serving.shutdown_delay_seconds,
+        drain_timeout=serving.shutdown_drain_seconds,
+    )
+)
+sys.exit(1 if outcome.forced else 0)
+```
+
+`serve_http` returns a `ServeOutcome` with the first signal, the number of
+requests cancelled and whether a second signal forced the end. It handles the
+signals itself and does not raise them again once serving has ended, so the
+process exits the way the caller says, here with status 0 after a clean
+shutdown. Without the keywords nothing is delayed and requests in flight get
+2 seconds, as before. An event stream a client holds open counts as a request
+in flight: it lasts the whole drain period and is then cancelled.
 
 #### In front of host routing
 
@@ -853,8 +904,9 @@ Entries without an expiry, such as DCR client registrations, are kept.
 
 ### `serve_http`
 
-`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False, wrap_app=None)`
-— serves `server` under every base URL until uvicorn stops. Mirrors
+`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False, wrap_app=None, on_shutdown_requested=None, shutdown_delay=0.0, drain_timeout=None)`
+— serves `server` under every base URL until uvicorn stops, and returns a
+`ServeOutcome`. Mirrors
 `FastMCP.run_http_async`: unset keywords fall back to FastMCP's settings, so
 `FASTMCP_*` environment variables keep working.
 
@@ -868,10 +920,24 @@ Entries without an expiry, such as DCR client registrations, are kept.
 | `trusted_proxies` | `str \| Sequence[str] \| None` | The reverse proxies whose `X-Forwarded-Host`, `-For` and `-Proto` the router acts on: IP addresses, networks or `*`. Turns uvicorn's own proxy handling off; `None` leaves it as it is (see [Behind a reverse proxy](#behind-a-reverse-proxy)) |
 | `strict_hosts` | `bool` | Answer `421` to a request for a hostname that is none of the base URLs', or without one, instead of serving it from the canonical identity (see [Refusing other hostnames](#refusing-other-hostnames)) |
 | `wrap_app` | `Callable[[ASGIApp], ASGIApp] \| None` | Called once with the host router; the app it returns is served in the router's place and receives every HTTP and WebSocket request first, including those the router or FastMCP's Host/Origin guard reject. It never receives lifespan events, which go to the router directly (see [In front of host routing](#in-front-of-host-routing)) |
+| `on_shutdown_requested` | `Callable[[int], Awaitable[None] \| None] \| None` | Called with the signal number when the first termination signal arrives, and awaited if it returns an awaitable, before anything closes. An exception in it is logged and does not stop the shutdown (see [Shutting down](#shutting-down)) |
+| `shutdown_delay` | `float` | Seconds the server keeps serving new requests after the first signal, before it closes its listener. Default `0` |
+| `drain_timeout` | `float \| None` | Seconds requests in flight get to finish once the listener is closed; `None` keeps 2 seconds. A `ValueError` next to `timeout_graceful_shutdown` in `uvicorn_config` |
 
 The other keywords are those of `FastMCP.run_http_async`. With
 `host_origin_protection` enabled, `allowed_hosts` must list every public
 hostname, since one list applies to every identity's app.
+
+### `ServeOutcome`
+
+`ServeOutcome(signal=None, cancelled_requests=0, forced=False)` — what
+`serve_http` returns. Frozen dataclass.
+
+| Attribute | Type | Description |
+| --- | --- | --- |
+| `signal` | `int \| None` | The first termination signal received; `None` if uvicorn stopped for another reason |
+| `cancelled_requests` | `int` | Requests still running when serving ended, cancelled at the end of the drain period or by a second signal |
+| `forced` | `bool` | Whether a second signal ended serving during the delay or the drain period |
 
 ### `build_host_router`
 

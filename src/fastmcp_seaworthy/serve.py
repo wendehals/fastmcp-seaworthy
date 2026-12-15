@@ -12,11 +12,13 @@ that adds a hostname later changes configuration, not code paths.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import ipaddress
 import logging
 import math
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
@@ -30,6 +32,9 @@ from .host_router import HostRouter, _TrustedProxies, check_distinct_hosts
 from .settings import SettingsError, Violations
 
 if TYPE_CHECKING:
+    import socket
+    from types import FrameType
+
     from fastmcp import FastMCP
     from fastmcp.server.auth.auth import AuthProvider
     from fastmcp.server.http import HostOriginProtection
@@ -127,6 +132,8 @@ class ServingSettings:
             serving.base_urls or ["http://localhost:8000"],
             auth_for,
             max_request_body_size=serving.max_request_body_bytes,
+            shutdown_delay=serving.shutdown_delay_seconds,
+            drain_timeout=serving.shutdown_drain_seconds,
         )
 
     Attributes:
@@ -141,9 +148,12 @@ class ServingSettings:
             for ``serve_http(max_request_body_size=...)``. ``None``, which only
             direct construction yields, keeps FastMCP's default.
         shutdown_delay_seconds: How long the server keeps accepting requests
-            after a termination signal before it closes its listener.
+            after a termination signal before it closes its listener, for
+            ``serve_http(shutdown_delay=...)``.
         shutdown_drain_seconds: How long requests in flight get to finish
-            once the listener is closed.
+            once the listener is closed, for ``serve_http(drain_timeout=...)``.
+            The default here, 25 seconds, is the one for a deployment;
+            ``serve_http`` itself keeps 2 seconds when given none.
 
     Raises:
         SettingsError: From construction, a ``ValueError`` naming every
@@ -287,6 +297,176 @@ def _wrapped(router: ASGIApp, wrap_app: AppWrapper | None) -> ASGIApp:
     if wrap_app is None:
         return router
     return _OuterApp(router, wrap_app(router))
+
+
+ShutdownCallback = Callable[[int], "Awaitable[None] | None"]
+"""Called with the signal number when the first termination signal arrives.
+
+May be a plain function or return an awaitable, which is awaited before the
+shutdown delay starts.
+"""
+
+DEFAULT_DRAIN_TIMEOUT = 2.0
+"""Seconds requests in flight get to finish when ``drain_timeout`` is unset:
+what ``FastMCP.run_http_async`` gives them."""
+
+
+@dataclass(frozen=True)
+class ServeOutcome:
+    """How :func:`serve_http` came to an end.
+
+    Attributes:
+        signal: The first termination signal received, ``None`` if uvicorn
+            stopped for another reason.
+        cancelled_requests: Requests that were still running when serving
+            ended and were cancelled: at the end of the drain period, or by a
+            second signal. An event stream a client holds open is a request.
+        forced: A second signal ended serving during the shutdown delay or
+            the drain period. A caller usually maps this to a failure exit
+            status.
+    """
+
+    signal: int | None = None
+    cancelled_requests: int = 0
+    forced: bool = False
+
+
+class _Server(uvicorn.Server):
+    """uvicorn's server with the shutdown sequence :func:`serve_http` documents.
+
+    uvicorn closes its listener on the first signal and ends at once on a
+    second ``SIGINT`` only. Here the first signal, whichever it is, calls
+    ``on_shutdown_requested`` and keeps serving for ``shutdown_delay`` seconds
+    before uvicorn's own shutdown starts, and any second signal forces the
+    end.
+
+    The signals are not raised again once serving has ended, as uvicorn does
+    with the ones it captured: ``serve_http`` returns a :class:`ServeOutcome`
+    and its caller decides how the process exits.
+    """
+
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        *,
+        on_shutdown_requested: ShutdownCallback | None = None,
+        shutdown_delay: float = 0.0,
+    ) -> None:
+        super().__init__(config)
+        self.signal: int | None = None
+        self.forced = False
+        self._on_shutdown_requested = on_shutdown_requested
+        self._shutdown_delay = shutdown_delay
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._closing: asyncio.Task[None] | None = None
+
+    async def serve(self, sockets: list[socket.socket] | None = None) -> None:
+        self._loop = asyncio.get_running_loop()
+        try:
+            await super().serve(sockets)
+        finally:
+            if self._closing is not None and not self._closing.done():
+                self._closing.cancel()
+
+    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+        # Runs as a signal handler: it only sets flags and hands the rest to
+        # the event loop, which the call below also wakes up.
+        if self.signal is None and self._loop is not None:
+            self.signal = sig
+            self._loop.call_soon_threadsafe(self._begin_closing)
+            return
+        # A second signal: no more waiting, for the delay or for requests.
+        self.forced = self.signal is not None
+        if self.signal is None:
+            self.signal = sig
+        self.force_exit = True
+        self.should_exit = True
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._abort_connections)
+
+    def _abort_connections(self) -> None:
+        """Drop the connections still open, so a forced end does not wait.
+
+        uvicorn's forced exit skips waiting for requests, but then waits for
+        its listeners to close, which on Python 3.12 and later lasts until
+        every connection is gone -- as long as a client cares to keep one.
+        """
+        for connection in list(self.server_state.connections):
+            transport = getattr(connection, "transport", None)
+            if transport is not None:
+                transport.abort()
+
+    def _begin_closing(self) -> None:
+        self._closing = asyncio.ensure_future(self._close_after_delay())
+
+    async def _close_after_delay(self) -> None:
+        assert self.signal is not None
+        if self._on_shutdown_requested is not None:
+            try:
+                result = self._on_shutdown_requested(self.signal)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.exception(
+                    "on_shutdown_requested failed; the shutdown goes on regardless"
+                )
+        if self._shutdown_delay > 0 and not self.should_exit:
+            await asyncio.sleep(self._shutdown_delay)
+        self.should_exit = True
+
+
+class _RequestCounter:
+    """Counts the requests that end by cancellation while the server closes.
+
+    The outermost layer of what uvicorn serves. uvicorn says how many tasks
+    it cancels at the end of the drain period only in a log line; this keeps
+    the number, and the tasks still running when serving ends at once.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.running: set[asyncio.Task[Any]] = set()
+        self.cancelled = 0
+        self.closing: Callable[[], bool] = lambda: False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        task = asyncio.current_task()
+        if scope["type"] == "lifespan" or task is None:
+            await self.app(scope, receive, send)
+            return
+        self.running.add(task)
+        try:
+            await self.app(scope, receive, send)
+        except asyncio.CancelledError:
+            if self.closing():
+                self.cancelled += 1
+            raise
+        finally:
+            self.running.discard(task)
+
+    async def cancel_running(self) -> int:
+        """Cancel what still runs; return every request cancelled in all."""
+        # One turn of the loop first, so tasks uvicorn has just cancelled get
+        # to count themselves rather than being cancelled twice.
+        await asyncio.sleep(0)
+        left = list(self.running)
+        for task in left:
+            task.cancel()
+        self.running.clear()
+        self.closing = lambda: False
+        return self.cancelled + len(left)
+
+
+def _check_seconds(name: str, value: object, *, zero: bool) -> None:
+    valid = (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and (value >= 0 if zero else value > 0)
+    )
+    if not valid:
+        rule = "0 or more" if zero else "above 0"
+        raise ValueError(f"{name} must be a number of seconds, {rule} -- got {value!r}")
 
 
 def _check_max_request_body_size(value: object) -> None:
@@ -464,11 +644,14 @@ async def serve_http(
     trusted_proxies: str | Sequence[str] | None = None,
     strict_hosts: bool = False,
     wrap_app: AppWrapper | None = None,
-) -> None:
+    on_shutdown_requested: ShutdownCallback | None = None,
+    shutdown_delay: float = 0.0,
+    drain_timeout: float | None = None,
+) -> ServeOutcome:
     """Serve ``server`` under every base URL until uvicorn stops.
 
     Mirrors ``FastMCP.run_http_async`` -- same settings fallbacks, same uvicorn
-    configuration, same keyword surface -- but serves the router from
+    configuration, same keyword surface and more -- but serves the router from
     :func:`build_host_router` instead of a single app. The keywords are spelled
     out rather than forwarded so that this function, not uvicorn, decides what a
     caller may set: anything unrecognized fails at startup instead of being
@@ -540,16 +723,60 @@ async def serve_http(
             ``lifespan`` scope: lifespan events go to the router directly, so
             the children start whatever the wrapper does with them.
 
+        on_shutdown_requested: Called with the signal number when the first
+            termination signal arrives, before anything closes; awaited if it
+            returns an awaitable. The place to report "not ready", so the
+            platform stops sending traffic. An exception in it is logged and
+            does not stop the shutdown.
+        shutdown_delay: Seconds the server keeps accepting and serving new
+            requests after the first signal, before it closes its listener.
+            On Kubernetes a pod that receives ``SIGTERM`` leaves the Service
+            endpoints only a moment later; a server that closes at once
+            refuses the requests still routed to it. ``0``, the default,
+            closes at once.
+        drain_timeout: Seconds the requests in flight get to finish once the
+            listener is closed; those still running then are cancelled.
+            ``None`` keeps 2 seconds, as ``FastMCP.run_http_async`` has it.
+            Cannot be combined with ``timeout_graceful_shutdown`` in
+            ``uvicorn_config``, which is the same value.
+
+    Shutdown:
+        The first ``SIGTERM`` or ``SIGINT`` (or ``SIGBREAK`` on Windows) calls
+        ``on_shutdown_requested`` and starts the ``shutdown_delay``, during
+        which the server serves as before. Then the listener closes, idle
+        connections with it, and the requests in flight get ``drain_timeout``
+        seconds; those still running at its end are cancelled, counted, and
+        logged once as a number. A second signal at any point ends serving
+        at once. The signals are handled here and not raised again
+        afterwards: the function returns, and the caller decides how the
+        process exits. The handlers are uvicorn's, which installs them only
+        on the main thread.
+
+    Returns:
+        The signal that ended serving, the number of requests cancelled, and
+        whether a second signal forced the end.
+
     Raises:
-        ValueError: For an argument :func:`build_host_router` refuses, or for
+        ValueError: For an argument :func:`build_host_router` refuses, for
             ``trusted_proxies`` together with ``proxy_headers`` or
             ``forwarded_allow_ips`` in ``uvicorn_config`` -- two places
-            deciding whom to trust is a mistake -- before the store is opened
-            and before uvicorn starts.
+            deciding whom to trust is a mistake -- for a ``shutdown_delay``
+            below 0, or for a ``drain_timeout`` that is not above 0 or is
+            given next to ``timeout_graceful_shutdown`` in
+            ``uvicorn_config``; before the store is opened and before uvicorn
+            starts.
     """
     from fastmcp.utilities.cli import log_server_banner
 
     _check_max_request_body_size(max_request_body_size)
+    _check_seconds("shutdown_delay", shutdown_delay, zero=True)
+    if drain_timeout is not None:
+        _check_seconds("drain_timeout", drain_timeout, zero=False)
+        if "timeout_graceful_shutdown" in (uvicorn_config or {}):
+            raise ValueError(
+                "drain_timeout cannot be combined with timeout_graceful_shutdown "
+                "in uvicorn_config: they are the same value"
+            )
     if trusted_proxies is not None:
         _TrustedProxies(trusted_proxies)
         conflicting = sorted(
@@ -603,7 +830,9 @@ async def serve_http(
             log_server_banner(server=server)
 
         config_kwargs: dict[str, Any] = {
-            "timeout_graceful_shutdown": 2,
+            "timeout_graceful_shutdown": (
+                DEFAULT_DRAIN_TIMEOUT if drain_timeout is None else drain_timeout
+            ),
             "lifespan": "on",
             "ws": "websockets-sansio",
         }
@@ -630,10 +859,26 @@ async def serve_http(
                     logger.info(
                         "Serving MCP server at %s%s", base_url.rstrip("/"), mcp_path
                     )
-                uvicorn_server = uvicorn.Server(
-                    uvicorn.Config(app, host=host, port=port, **config_kwargs)
+                counter = _RequestCounter(app)
+                uvicorn_server = _Server(
+                    uvicorn.Config(counter, host=host, port=port, **config_kwargs),
+                    on_shutdown_requested=on_shutdown_requested,
+                    shutdown_delay=shutdown_delay,
                 )
+                counter.closing = lambda: uvicorn_server.should_exit
                 await uvicorn_server.serve()
+                cancelled = await counter.cancel_running()
+                if cancelled:
+                    logger.warning(
+                        "Cancelled %d request(s) still running at the end of the "
+                        "shutdown",
+                        cancelled,
+                    )
+                return ServeOutcome(
+                    signal=uvicorn_server.signal,
+                    cancelled_requests=cancelled,
+                    forced=uvicorn_server.forced,
+                )
     finally:
         if client_storage is not None:
             await client_storage.close()
