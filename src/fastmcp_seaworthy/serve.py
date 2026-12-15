@@ -22,6 +22,7 @@ import ipaddress
 import logging
 import math
 import os
+import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -37,7 +38,6 @@ from .host_router import HostRouter, _TrustedProxies, check_distinct_hosts
 from .settings import SettingsError, Violations
 
 if TYPE_CHECKING:
-    import socket
     from types import FrameType
 
     from fastmcp import FastMCP
@@ -313,6 +313,16 @@ the shutdown goes no further until it has returned -- or a second signal
 forces the end.
 """
 
+StartedCallback = Callable[[Sequence[tuple[str, int]]], "Awaitable[None] | None"]
+"""Called once the server is serving, with the addresses it listens on.
+
+Each address is a ``(host, port)`` pair as the bound socket reports it: port
+``0`` resolved to the port the system chose, an IPv6 host without brackets.
+May be a plain function or return an awaitable, which is awaited before
+uvicorn's main loop starts. It must return promptly: nothing bounds the wait
+but a second termination signal.
+"""
+
 DEFAULT_DRAIN_TIMEOUT = 2.0
 """Seconds requests in flight get to finish when ``drain_timeout`` is unset:
 what ``FastMCP.run_http_async`` gives them."""
@@ -350,6 +360,10 @@ class _Server(uvicorn.Server):
     before uvicorn's own shutdown starts, and any second signal forces the
     end.
 
+    ``on_started`` is called at the end of uvicorn's startup, once the app's
+    lifespan has started and the listener is bound; uvicorn exits before
+    either failure gets that far.
+
     The signals are not raised again once serving has ended, as uvicorn does
     with the ones it captured: ``serve_http`` returns a :class:`ServeOutcome`
     and its caller decides how the process exits.
@@ -360,25 +374,65 @@ class _Server(uvicorn.Server):
         config: uvicorn.Config,
         *,
         on_shutdown_requested: ShutdownCallback | None = None,
+        on_started: StartedCallback | None = None,
         shutdown_delay: float = 0.0,
     ) -> None:
         super().__init__(config)
         self.signal: int | None = None
         self.forced = False
         self._on_shutdown_requested = on_shutdown_requested
+        self._on_started = on_started
         self._shutdown_delay = shutdown_delay
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closing: asyncio.Task[None] | None = None
         self._forcing: asyncio.Task[None] | None = None
+        self._starting: asyncio.Future[None] | None = None
 
     async def serve(self, sockets: list[socket.socket] | None = None) -> None:
         self._loop = asyncio.get_running_loop()
         try:
             await super().serve(sockets)
         finally:
-            for task in (self._closing, self._forcing):
+            for task in (self._closing, self._forcing, self._starting):
                 if task is not None and not task.done():
                     task.cancel()
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        # uvicorn calls sys.exit() here when the lifespan or the bind fails,
+        # so ``started`` is only ever set on a server that serves.
+        await super().startup(sockets)
+        if self.started and self._on_started is not None:
+            await self._notify_started(self._on_started)
+
+    def _addresses(self) -> tuple[tuple[str, int], ...]:
+        """The ``(host, port)`` of every TCP listener, as bound.
+
+        A Unix-domain listener (``uds`` or ``fd`` in uvicorn's config) has
+        no host and port and is left out.
+        """
+        addresses: list[tuple[str, int]] = []
+        for server in self.servers:
+            for sock in server.sockets:
+                if sock.family in (socket.AF_INET, socket.AF_INET6):
+                    # IPv6 adds flow info and scope ID after host and port.
+                    host, port = sock.getsockname()[:2]
+                    addresses.append((host, port))
+        return tuple(addresses)
+
+    async def _notify_started(self, on_started: StartedCallback) -> None:
+        try:
+            result = on_started(self._addresses())
+            if inspect.isawaitable(result):
+                # A task of its own, so that a second signal can end the wait.
+                starting = self._starting = asyncio.ensure_future(result)
+                try:
+                    await asyncio.wait({starting})
+                finally:
+                    starting.cancel()
+                if not starting.cancelled():
+                    starting.result()
+        except Exception:
+            logger.exception("on_started failed; serving goes on regardless")
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         # Runs as a signal handler: it only sets flags and hands the rest to
@@ -397,6 +451,8 @@ class _Server(uvicorn.Server):
             self._loop.call_soon_threadsafe(self._begin_forcing)
 
     def _begin_forcing(self) -> None:
+        if self._starting is not None:
+            self._starting.cancel()
         if self._forcing is None:
             self._forcing = asyncio.ensure_future(self._abort_connections())
 
@@ -882,6 +938,7 @@ async def serve_http(
     strict_hosts: bool = False,
     wrap_app: AppWrapper | None = None,
     on_shutdown_requested: ShutdownCallback | None = None,
+    on_started: StartedCallback | None = None,
     shutdown_delay: float = 0.0,
     drain_timeout: float | None = None,
 ) -> ServeOutcome:
@@ -968,6 +1025,16 @@ async def serve_http(
             bounds the wait, and the shutdown goes no further until it has
             returned or a second signal forces the end. An exception in it is
             logged and does not stop the shutdown.
+        on_started: Called once the server is serving: after the app's
+            lifespan has started and the listener is bound, before uvicorn's
+            main loop. Receives the ``(host, port)`` of every listener as
+            bound, so ``port=0`` reports the port the system chose; an IPv6
+            host comes without brackets, and a Unix-domain listener is left
+            out. Awaited if it returns an awaitable; requests are already
+            being served meanwhile. Never called when the lifespan or the
+            bind fails. The place to log or record "started". It must return
+            promptly: nothing bounds the wait but a second signal, which
+            cancels it. An exception in it is logged and serving goes on.
         shutdown_delay: Seconds the server keeps accepting and serving new
             requests after the first signal, before it closes its listener.
             On Kubernetes a pod that receives ``SIGTERM`` leaves the Service
@@ -1091,6 +1158,7 @@ async def serve_http(
                 uvicorn_server = _Server(
                     uvicorn.Config(counter, host=host, port=port, **config_kwargs),
                     on_shutdown_requested=on_shutdown_requested,
+                    on_started=on_started,
                     shutdown_delay=shutdown_delay,
                 )
                 counter.closing = lambda: uvicorn_server.should_exit

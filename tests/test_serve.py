@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import signal
+import socket
+from collections.abc import Sequence
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -365,6 +367,11 @@ def harmless_signals():
             signal.signal(sig, handler)
 
 
+def _url_host(host: str) -> str:
+    """``host`` as it goes into a URL: an IPv6 address in brackets."""
+    return f"[{host}]" if ":" in host else host
+
+
 @asynccontextmanager
 async def serving(server: FastMCP, base_urls, auth_for=lambda _: None, **kwargs):
     """Run ``serve_http`` for real, on a free loopback port, in a task.
@@ -381,13 +388,14 @@ async def serving(server: FastMCP, base_urls, auth_for=lambda _: None, **kwargs)
             created.append(self)
 
     config = {"log_level": "warning", **kwargs.pop("uvicorn_config", {})}
+    host = kwargs.pop("host", "127.0.0.1")
     with patch.object(serve, "_Server", CapturedServer), harmless_signals():
         task = asyncio.create_task(
             serve.serve_http(
                 server,
                 base_urls,
                 auth_for,
-                host="127.0.0.1",
+                host=host,
                 port=0,
                 show_banner=False,
                 uvicorn_config=config,
@@ -401,7 +409,7 @@ async def serving(server: FastMCP, base_urls, auth_for=lambda _: None, **kwargs)
                     raise AssertionError("serve_http returned before it served")
                 await asyncio.sleep(0.01)
             port = created[0].servers[0].sockets[0].getsockname()[1]
-            yield f"http://127.0.0.1:{port}", created[0], task
+            yield f"http://{_url_host(host)}:{port}", created[0], task
         finally:
             if created:
                 created[0].should_exit = True
@@ -1169,6 +1177,7 @@ class TestGracefulShutdown:
             )
             assert uvicorn_mod.Server.call_args.kwargs == {
                 "on_shutdown_requested": print,
+                "on_started": None,
                 "shutdown_delay": 5,
             }
 
@@ -1210,6 +1219,188 @@ class TestGracefulShutdown:
         uvicorn_mod.Server.assert_not_called()
 
 
+def _ipv6_loopback() -> bool:
+    """Whether this host can bind to ``::1``."""
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+@asynccontextmanager
+async def _broken_lifespan():
+    raise RuntimeError("session manager unavailable")
+    yield
+
+
+class TestOnStarted:
+    """``on_started`` runs once the app's lifespan has started and the
+    listener is bound, and never when either fails. Driven by what the
+    callback sees and by the outcome, never by time."""
+
+    async def test_it_is_called_once_with_the_bound_address(self):
+        held = Held()
+        calls: list[Sequence[tuple[str, int]]] = []
+        async with held.serving(on_started=calls.append) as (url, server, task):
+            server.should_exit = True
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        port = int(url.rsplit(":", 1)[1])
+        assert port != 0
+        assert calls == [(("127.0.0.1", port),)]
+        assert outcome == serve.ServeOutcome()
+
+    @pytest.mark.skipif(not _ipv6_loopback(), reason="no IPv6 loopback")
+    async def test_an_ipv6_address_is_reported_as_host_and_port(self):
+        held = Held()
+        calls: list[Sequence[tuple[str, int]]] = []
+        async with held.serving(host="::1", on_started=calls.append) as (url, _, _):
+            port = int(url.rsplit(":", 1)[1])
+            assert (await held.call(url, "ping")).status_code == 200
+
+        assert calls == [(("::1", port),)]
+
+    async def test_an_awaitable_callback_can_already_reach_the_server(self):
+        """Awaited before serving goes on: the lifespan has started and the
+        address it is given accepts requests."""
+        held = Held()
+        responses: list[httpx2.Response] = []
+        returned = asyncio.Event()
+
+        async def on_started(addresses: Sequence[tuple[str, int]]) -> None:
+            ((host, port),) = addresses
+            responses.append(await held.call(f"http://{host}:{port}", "ping"))
+            returned.set()
+
+        async with held.serving(on_started=on_started) as (_, server, task):
+            await asyncio.wait_for(returned.wait(), timeout=30)
+            server.should_exit = True
+            await asyncio.wait_for(task, timeout=30)
+
+        (response,) = responses
+        assert response.status_code == 200
+        assert "pong" in response.text
+
+    async def test_a_failing_callback_is_logged_and_serving_goes_on(self, caplog):
+        held = Held()
+
+        def on_started(_: Sequence[tuple[str, int]]) -> None:
+            raise RuntimeError("started record not written")
+
+        with caplog.at_level("ERROR", logger="fastmcp_seaworthy.serve"):
+            async with held.serving(on_started=on_started) as (url, server, task):
+                assert (await held.call(url, "ping")).status_code == 200
+                server.should_exit = True
+                outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome()
+        assert "on_started failed" in caplog.text
+        assert "started record not written" in caplog.text
+
+    async def test_a_failing_awaitable_callback_is_logged_too(self, caplog):
+        held = Held()
+
+        async def on_started(_: Sequence[tuple[str, int]]) -> None:
+            await asyncio.sleep(0)
+            raise RuntimeError("started record not written")
+
+        with caplog.at_level("ERROR", logger="fastmcp_seaworthy.serve"):
+            async with held.serving(on_started=on_started) as (url, server, task):
+                assert (await held.call(url, "ping")).status_code == 200
+                server.should_exit = True
+                outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome()
+        assert "on_started failed" in caplog.text
+        assert "started record not written" in caplog.text
+
+    async def test_a_second_signal_ends_the_wait_for_a_callback_that_hangs(self):
+        held = Held()
+        entered, requested = asyncio.Event(), asyncio.Event()
+
+        async def never_returns(_: Sequence[tuple[str, int]]) -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        async with held.serving(
+            on_started=never_returns, on_shutdown_requested=lambda _: requested.set()
+        ) as (_, _, task):
+            await asyncio.wait_for(entered.wait(), timeout=30)
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.wait_for(requested.wait(), timeout=30)
+            signal.raise_signal(signal.SIGTERM)
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(signal=signal.SIGTERM, forced=True)
+
+    async def test_it_is_not_called_when_the_port_is_taken(self):
+        calls: list[Sequence[tuple[str, int]]] = []
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            with harmless_signals(), pytest.raises(SystemExit):
+                await serve.serve_http(
+                    FastMCP(name="s"),
+                    [PRIMARY],
+                    lambda _: None,
+                    host="127.0.0.1",
+                    port=taken.getsockname()[1],
+                    show_banner=False,
+                    uvicorn_config={"log_level": "critical"},
+                    on_started=calls.append,
+                )
+
+        assert calls == []
+
+    async def test_it_is_not_called_when_the_lifespan_fails(self):
+        calls: list[Sequence[tuple[str, int]]] = []
+        build_app = serve.build_app
+
+        def with_a_broken_child(*args, **kwargs):
+            app = build_app(*args, **kwargs)
+            child: Any = getattr(app, "_children")[0]  # noqa: B009
+            child.router.lifespan_context = lambda _: _broken_lifespan()
+            return app
+
+        with (
+            patch.object(serve, "build_app", with_a_broken_child),
+            harmless_signals(),
+            pytest.raises(SystemExit),
+        ):
+            await serve.serve_http(
+                FastMCP(name="s"),
+                [PRIMARY],
+                lambda _: None,
+                host="127.0.0.1",
+                port=0,
+                show_banner=False,
+                uvicorn_config={"log_level": "critical"},
+                on_started=calls.append,
+            )
+
+        assert calls == []
+
+    async def test_the_callback_reaches_uvicorn(self):
+        with (
+            patch.object(serve, "create_streamable_http_app"),
+            patch.object(serve, "HostRouter"),
+            fake_uvicorn() as uvicorn_mod,
+        ):
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY],
+                lambda _: None,
+                show_banner=False,
+                on_started=print,
+            )
+
+        assert uvicorn_mod.Server.call_args.kwargs["on_started"] is print
+
+
 SERVING_ONLY = {
     "client_storage",
     "show_banner",
@@ -1219,6 +1410,7 @@ SERVING_ONLY = {
     "uvicorn_config",
     "stateless",
     "on_shutdown_requested",
+    "on_started",
     "shutdown_delay",
     "drain_timeout",
 }
