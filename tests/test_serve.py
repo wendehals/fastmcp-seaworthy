@@ -7,7 +7,7 @@ import inspect
 import signal
 import socket
 from collections.abc import Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1232,7 +1232,8 @@ def _ipv6_loopback() -> bool:
 
 
 @asynccontextmanager
-async def _broken_lifespan():
+async def _broken_lifespan(entered: list[str]):
+    entered.append("lifespan")
     raise RuntimeError("session manager unavailable")
     yield
 
@@ -1358,18 +1359,21 @@ class TestOnStarted:
 
     async def test_it_is_not_called_when_the_lifespan_fails(self):
         calls: list[Sequence[tuple[str, int]]] = []
+        entered: list[str] = []
         build_app = serve.build_app
 
         def with_a_broken_child(*args, **kwargs):
             app = build_app(*args, **kwargs)
             child: Any = getattr(app, "_children")[0]  # noqa: B009
-            child.router.lifespan_context = lambda _: _broken_lifespan()
+            child.router.lifespan_context = lambda _: _broken_lifespan(entered)
             return app
 
+        # uvicorn up to 0.40 at least returns without serving; newer
+        # releases exit. Neither sets ``started``.
         with (
             patch.object(serve, "build_app", with_a_broken_child),
             harmless_signals(),
-            pytest.raises(SystemExit),
+            suppress(SystemExit),
         ):
             await serve.serve_http(
                 FastMCP(name="s"),
@@ -1382,6 +1386,7 @@ class TestOnStarted:
                 on_started=calls.append,
             )
 
+        assert entered == ["lifespan"]
         assert calls == []
 
     async def test_the_callback_reaches_uvicorn(self):

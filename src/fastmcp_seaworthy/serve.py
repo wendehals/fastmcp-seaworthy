@@ -361,8 +361,8 @@ class _Server(uvicorn.Server):
     end.
 
     ``on_started`` is called at the end of uvicorn's startup, once the app's
-    lifespan has started and the listener is bound; uvicorn exits before
-    either failure gets that far.
+    lifespan has started and the listener is bound; uvicorn leaves its
+    startup without setting ``started`` when either fails.
 
     The signals are not raised again once serving has ended, as uvicorn does
     with the ones it captured: ``serve_http`` returns a :class:`ServeOutcome`
@@ -398,8 +398,9 @@ class _Server(uvicorn.Server):
                     task.cancel()
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-        # uvicorn calls sys.exit() here when the lifespan or the bind fails,
-        # so ``started`` is only ever set on a server that serves.
+        # When the lifespan or the bind fails, uvicorn returns from here or
+        # calls sys.exit() -- which, depends on its version -- but never sets
+        # ``started``: only a server that serves gets the callback.
         await super().startup(sockets)
         if self.started and self._on_started is not None:
             await self._notify_started(self._on_started)
