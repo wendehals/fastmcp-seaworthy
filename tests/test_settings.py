@@ -7,8 +7,10 @@ or from the README table generated from it.
 
 from __future__ import annotations
 
+import copy
 import importlib
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -298,6 +300,28 @@ class TestEveryViolationAtOnce:
 
 
 class TestSettingsError:
+    @pytest.mark.parametrize(
+        "duplicate",
+        [copy.copy, copy.deepcopy, lambda error: pickle.loads(pickle.dumps(error))],
+        ids=["copy", "deepcopy", "pickle"],
+    )
+    def test_it_can_be_copied_and_pickled(self, duplicate):
+        """Whatever carries an exception between processes or keeps one for
+        later does this; the order of an extended catalog survives it."""
+        error = SettingsError(
+            [
+                Violation("BASE_URLS", "entry 1 is not a URL", "x"),
+                Violation("STORE_BACKEND", "must be file"),
+            ],
+            settings=tuple(reversed(SETTINGS)),
+        )
+
+        again = duplicate(error)
+
+        assert type(again) is SettingsError
+        assert again.violations == error.violations
+        assert str(again) == str(error)
+
     def test_violation_text(self):
         assert str(Violation("A", "must be set")) == "A must be set"
         assert str(Violation("A", "must be 1", "2")) == "A must be 1 -- got '2'"

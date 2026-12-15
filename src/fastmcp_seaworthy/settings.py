@@ -603,10 +603,25 @@ class SettingsError(ValueError):
         )
         super().__init__("\n".join(str(violation) for violation in self.violations))
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        # An exception is copied and pickled from its ``args``, here the
+        # message, which the constructor cannot take for the violations.
+        return _restored, (type(self), self.violations, self.args)
+
     @classmethod
     def of(cls, name: str, rule: str, value: str | None = None) -> SettingsError:
         """An error with the one violation ``Violation(name, rule, value)``."""
         return cls((Violation(name, rule, value),))
+
+
+def _restored(
+    cls: type[SettingsError], violations: tuple[Violation, ...], args: tuple[Any, ...]
+) -> SettingsError:
+    """A copy of a :class:`SettingsError`, whatever catalog ordered the original."""
+    error = cls.__new__(cls)
+    error.violations = violations
+    error.args = args
+    return error
 
 
 class Violations:
