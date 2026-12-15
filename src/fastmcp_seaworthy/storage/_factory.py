@@ -7,9 +7,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from ..settings import SettingsError
+
 if TYPE_CHECKING:
     from key_value.aio.stores.base import BaseContextManagerStore
 
+    from ..settings import Violations
     from ._settings import OAuthStateSettings
 
 _TRUTHY = ("1", "true", "yes", "on")
@@ -31,8 +34,8 @@ def env_flag(environ: Mapping[str, str], name: str, *, default: bool) -> bool:
         return True
     if value in _FALSY:
         return False
-    raise ValueError(
-        f"{name} must be one of {', '.join((*_TRUTHY, *_FALSY))} -- got {raw!r}"
+    raise SettingsError.of(
+        name, f"must be one of {', '.join((*_TRUTHY, *_FALSY))}", raw
     )
 
 
@@ -57,22 +60,23 @@ class StoreFactory(ABC):
     """The settings that decide where the state lives, named in startup errors."""
 
     @abstractmethod
-    def settings_from_env(self, environ: Mapping[str, str]) -> dict[str, Any]:
+    def settings_from_env(
+        self, environ: Mapping[str, str], found: Violations
+    ) -> dict[str, Any]:
         """Read the backend's own settings, as ``OAuthStateSettings`` keywords.
 
-        Empty values count as unset.
+        Empty values count as unset. A value that cannot be parsed is added to
+        ``found`` and left out of the result, so its default applies and the
+        other settings are still read and checked.
         """
 
     @abstractmethod
-    def validate(self, settings: OAuthStateSettings) -> None:
-        """Refuse settings the backend could not start with.
+    def validate(self, settings: OAuthStateSettings, found: Violations) -> None:
+        """Add to ``found`` every setting the backend could not start with.
 
         Called on construction of ``settings`` when the backend is selected,
         so a bad value fails together with every other setting rather than at
         the first request.
-
-        Raises:
-            ValueError: Naming the setting at fault.
         """
 
     @abstractmethod

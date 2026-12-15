@@ -1,17 +1,38 @@
 """The catalog of every environment variable this package reads.
 
-Each reader -- :meth:`OAuthStateSettings.from_env
+Each reader -- :meth:`ServingSettings.from_env
+<fastmcp_seaworthy.serve.ServingSettings.from_env>`,
+:meth:`OAuthStateSettings.from_env
 <fastmcp_seaworthy.storage.OAuthStateSettings.from_env>`,
 :meth:`ClientAllowlist.from_env
-<fastmcp_seaworthy.clients.ClientAllowlist.from_env>` and
+<fastmcp_seaworthy.clients.ClientAllowlist.from_env>`,
 :meth:`OAuthHardening.from_env
-<fastmcp_seaworthy.hardening.OAuthHardening.from_env>` -- parses and validates
+<fastmcp_seaworthy.hardening.OAuthHardening.from_env>` and
+:meth:`UpstreamSettings.from_env
+<fastmcp_seaworthy.upstream.UpstreamSettings.from_env>` -- parses and validates
 its own variables. This module lists them in one place, with the name, the
 default, the valid values and what each one does, and renders the table the
 README shows. The tests check the catalog against the readers (each reads
 exactly its catalogued variables, with the catalogued defaults, and names the
 variable when it refuses a value) and against the README, so neither can
 drift from the code.
+
+A reader does not stop at the first value it refuses. It checks all its
+variables and raises one :class:`SettingsError` that carries a
+:class:`Violation` for each, so an operator with three typos needs one
+restart, not three. A server with several readers, its own included, reports
+them together with :class:`Violations`::
+
+    from fastmcp_seaworthy.settings import Violations
+
+    found = Violations()
+    with found.collect():
+        state = OAuthStateSettings.from_env()
+    with found.collect():
+        hardening = OAuthHardening.from_env()
+    if not my_greeting:
+        found.add("MY_SERVER_GREETING", "must not be empty")
+    found.raise_if_any()
 
 A downstream package that reads settings of its own extends the catalog
 rather than redefining it, and can hold its readers to the same check::
@@ -35,13 +56,26 @@ rather than redefining it, and can hold its readers to the same check::
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from typing import Any, TypeVar
 
-__all__ = ["SETTINGS", "Setting", "attribute_of", "markdown_table", "reads", "setting"]
+__all__ = [
+    "SETTINGS",
+    "Setting",
+    "SettingsError",
+    "Violation",
+    "Violations",
+    "attribute_of",
+    "markdown_table",
+    "reads",
+    "setting",
+]
 
 _UNSET = object()
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -88,12 +122,69 @@ class Setting:
         return f"`{self.default}`"
 
 
+_SERVING = "fastmcp_seaworthy.serve.ServingSettings.from_env"
 _STORAGE = "fastmcp_seaworthy.storage.OAuthStateSettings.from_env"
 _CLIENTS = "fastmcp_seaworthy.clients.ClientAllowlist.from_env"
 _HARDENING = "fastmcp_seaworthy.hardening.OAuthHardening.from_env"
 _UPSTREAM = "fastmcp_seaworthy.upstream.UpstreamSettings.from_env"
 
 SETTINGS: tuple[Setting, ...] = (
+    Setting(
+        name="BASE_URLS",
+        reader=_SERVING,
+        attribute="base_urls",
+        default=(),
+        valid=(
+            "absolute `https://` URLs, separated by commas; `http://` only for "
+            "`localhost`, `127.0.0.0/8` and `::1`; no user name, password, query "
+            "or fragment; one hostname each"
+        ),
+        description=(
+            "The public base URLs the server is served under, canonical first "
+            "(see [Serving several hostnames](#serving-several-hostnames)). "
+            "Unset, the server decides what to serve under, for local "
+            "development for instance; `serve_http` itself needs at least one."
+        ),
+    ),
+    Setting(
+        name="MAX_REQUEST_BODY_BYTES",
+        reader=_SERVING,
+        attribute="max_request_body_bytes",
+        default=1048576,
+        shown_default="`1048576` (1 MiB)",
+        valid="`1` or more",
+        description=(
+            "Largest request body the MCP endpoint accepts, for "
+            "`serve_http(max_request_body_size=...)`; a larger one gets `413`. "
+            "The OAuth routes have their own limit, "
+            "`OAUTH_MAX_REQUEST_BODY_BYTES`."
+        ),
+    ),
+    Setting(
+        name="SHUTDOWN_DELAY_SECONDS",
+        reader=_SERVING,
+        attribute="shutdown_delay_seconds",
+        default=0,
+        valid="a number, `0` or more",
+        description=(
+            "Seconds the server keeps accepting requests after a termination "
+            "signal, before it closes its listener. On Kubernetes, the time "
+            "until the pod has left the Service endpoints."
+        ),
+    ),
+    Setting(
+        name="SHUTDOWN_DRAIN_SECONDS",
+        reader=_SERVING,
+        attribute="shutdown_drain_seconds",
+        default=25,
+        valid="a number above `0`",
+        description=(
+            "Seconds requests in flight get to finish once the listener is "
+            "closed; those still running then are cancelled. Delay and drain "
+            "together must stay below the time the platform waits before it "
+            "kills the process (30 seconds by default on Kubernetes)."
+        ),
+    ),
     Setting(
         name="JWT_SIGNING_KEY",
         reader=_STORAGE,
@@ -442,6 +533,139 @@ SETTINGS: tuple[Setting, ...] = (
     ),
 )
 """Every environment variable this package reads, in README order."""
+
+
+@dataclass(frozen=True)
+class Violation:
+    """One value a settings reader refuses.
+
+    Attributes:
+        name: The environment variable.
+        rule: What the variable must be, worded to follow its name: ``must be
+            a whole number between 1 and 900``, ``is required for
+            STORE_BACKEND=postgres``.
+        value: The refused value. ``None`` for a secret
+            (:attr:`Setting.secret`), for a value that may carry one or that
+            is attacker-chosen text, and where there is no single value to
+            show, as for a variable that is missing.
+
+    ``str()`` gives the sentence an error shows: the name, the rule and, when
+    there is one, the value.
+    """
+
+    name: str
+    rule: str
+    value: str | None = None
+
+    def __str__(self) -> str:
+        text = f"{self.name} {self.rule}"
+        if self.value is not None:
+            text += f" -- got {self.value!r}"
+        return text
+
+
+class SettingsError(ValueError):
+    """Every value a settings reader refuses, in one error.
+
+    A ``ValueError``, so code that catches the error the readers used to raise
+    for the first refused value keeps working. ``str()`` lists the violations,
+    one per line.
+
+    Args:
+        violations: What was refused. Repeated ones are dropped.
+        settings: The catalog that gives the order -- catalog order, then
+            everything it does not list in the order given -- and names the
+            secrets, whose values are dropped here even if a violation
+            carries one. A downstream package passes its extended catalog.
+
+    Attributes:
+        violations: The violations, in catalog order.
+    """
+
+    violations: tuple[Violation, ...]
+
+    def __init__(
+        self,
+        violations: Iterable[Violation],
+        *,
+        settings: Iterable[Setting] | None = None,
+    ) -> None:
+        catalog = SETTINGS if settings is None else tuple(settings)
+        position = {entry.name: index for index, entry in enumerate(catalog)}
+        secrets = {entry.name for entry in catalog if entry.secret}
+        unique = dict.fromkeys(
+            replace(violation, value=None) if violation.name in secrets else violation
+            for violation in violations
+        )
+        self.violations = tuple(
+            sorted(unique, key=lambda v: position.get(v.name, len(position)))
+        )
+        super().__init__("\n".join(str(violation) for violation in self.violations))
+
+    @classmethod
+    def of(cls, name: str, rule: str, value: str | None = None) -> SettingsError:
+        """An error with the one violation ``Violation(name, rule, value)``."""
+        return cls((Violation(name, rule, value),))
+
+
+class Violations:
+    """Collects the violations of several checks, to raise them as one error.
+
+    Run each independent check inside :meth:`collect`, which keeps the
+    violations of a :class:`SettingsError` raised there instead of letting it
+    stop the checks that follow, :meth:`add` what the caller finds itself, and
+    end with :meth:`raise_if_any` or :meth:`finish`.
+    """
+
+    def __init__(self) -> None:
+        self._found: list[Violation] = []
+
+    def add(self, name: str, rule: str, value: str | None = None) -> None:
+        """Record ``Violation(name, rule, value)``."""
+        self._found.append(Violation(name, rule, value))
+
+    @contextmanager
+    def collect(self) -> Generator[None]:
+        """Keep the violations of a :class:`SettingsError` raised in the block.
+
+        The rest of the block is skipped, as with any exception; code after
+        the block runs. Any other exception passes through.
+        """
+        try:
+            yield
+        except SettingsError as error:
+            self._found.extend(error.violations)
+
+    def __bool__(self) -> bool:
+        return bool(self._found)
+
+    def __iter__(self) -> Iterator[Violation]:
+        return iter(tuple(self._found))
+
+    def raise_if_any(self, *, settings: Iterable[Setting] | None = None) -> None:
+        """Raise one :class:`SettingsError` with everything collected, if anything.
+
+        Args:
+            settings: The catalog for order and secrets; see
+                :class:`SettingsError`.
+        """
+        if self._found:
+            raise SettingsError(self._found, settings=settings)
+
+    def finish(
+        self, build: Callable[[], T], *, settings: Iterable[Setting] | None = None
+    ) -> T:
+        """Return ``build()``, unless it or anything before it was refused.
+
+        The last step of a reader: ``build`` constructs the settings object
+        from the values parsed so far, and what its validation refuses joins
+        what parsing collected in one :class:`SettingsError`.
+        """
+        result: list[T] = []
+        with self.collect():
+            result.append(build())
+        self.raise_if_any(settings=settings)
+        return result[0]
 
 
 def _cell(text: str) -> str:

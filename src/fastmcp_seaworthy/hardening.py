@@ -62,6 +62,7 @@ from ._limits import (
     source_key,
     too_many,
 )
+from .settings import Violations
 
 if TYPE_CHECKING:
     from mcp.server.auth.provider import AuthorizationCode
@@ -111,10 +112,6 @@ class RefreshInFlight(Exception):
     retry_after = 1
 
 
-def _settings_error(name: str, rule: str) -> ValueError:
-    return ValueError(f"{name} must be {rule}")
-
-
 @dataclass(frozen=True)
 class OAuthHardening:
     """Lifetimes, refresh ledger, revocation and request limits of an ``OAuthProxy``.
@@ -159,7 +156,8 @@ class OAuthHardening:
     lets only one of them rotate, and the other gets ``invalid_grant``.
 
     Raises:
-        ValueError: From construction, for a value out of its range.
+        SettingsError: From construction, a ``ValueError`` naming every value
+            out of its range.
     """
 
     access_token_expiry_seconds: int = MAX_ACCESS_TOKEN_EXPIRY_SECONDS
@@ -171,10 +169,6 @@ class OAuthHardening:
     rate_limit_window_seconds: int = 60
 
     def __post_init__(self) -> None:
-        for field in fields(self):
-            value = getattr(self, field.name)
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise _settings_error(_ENV_NAMES[field.name], "a whole number")
         ranges = {
             "access_token_expiry_seconds": (1, MAX_ACCESS_TOKEN_EXPIRY_SECONDS),
             "authorization_code_expiry_seconds": (
@@ -187,15 +181,22 @@ class OAuthHardening:
             "max_token_requests_per_ip": (0, None),
             "rate_limit_window_seconds": (1, None),
         }
-        for name, (low, high) in ranges.items():
-            value = getattr(self, name)
+        found = Violations()
+        for field in fields(self):
+            value = getattr(self, field.name)
+            variable = _ENV_NAMES[field.name]
+            if isinstance(value, bool) or not isinstance(value, int):
+                found.add(variable, "must be a whole number", repr(value))
+                continue
+            low, high = ranges[field.name]
             if value < low or (high is not None and value > high):
                 rule = (
                     f"between {low} and {high}"
                     if high is not None
                     else f"{low} or more"
                 )
-                raise _settings_error(_ENV_NAMES[name], rule)
+                found.add(variable, f"must be {rule}", str(value))
+        found.raise_if_any()
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> OAuthHardening:
@@ -220,9 +221,11 @@ class OAuthHardening:
             environ: Where to read from. Defaults to ``os.environ``.
 
         Raises:
-            ValueError: For a value that is not a whole number or out of range.
+            SettingsError: A ``ValueError`` naming every value that is not a
+                whole number or out of range, not only the first.
         """
         env = os.environ if environ is None else environ
+        found = Violations()
         values: dict[str, Any] = {}
         for name, variable in _ENV_NAMES.items():
             raw = env.get(variable)
@@ -231,8 +234,9 @@ class OAuthHardening:
             try:
                 values[name] = int(raw.strip())
             except ValueError:
-                raise _settings_error(variable, "a whole number") from None
-        return cls(**values)
+                # The default stands in, so the other values are still checked.
+                found.add(variable, "must be a whole number", raw)
+        return found.finish(lambda: cls(**values))
 
     def describe(self) -> str:
         """Name the settings, for the startup log."""

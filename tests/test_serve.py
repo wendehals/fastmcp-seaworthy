@@ -11,6 +11,8 @@ from fastmcp import FastMCP
 
 from fastmcp_seaworthy import serve
 from fastmcp_seaworthy.host_router import HostRouter
+from fastmcp_seaworthy.serve import ServingSettings
+from fastmcp_seaworthy.settings import SettingsError
 from tests.test_host_router_integration import _initialize_body, _post_mcp, running
 
 PRIMARY = "https://mcp.example.io"
@@ -434,3 +436,142 @@ class TestWrapApp:
             app = await _served_app(FastMCP(name="s"), [PRIMARY, ALIAS])
 
         assert app is router_cls.return_value
+
+
+class TestServingSettings:
+    def test_unset_everything_is_the_default(self):
+        assert ServingSettings.from_env({}) == ServingSettings(
+            base_urls=(),
+            max_request_body_bytes=1024 * 1024,
+            shutdown_delay_seconds=0.0,
+            shutdown_drain_seconds=25.0,
+        )
+
+    def test_values_from_the_environment(self):
+        serving = ServingSettings.from_env(
+            {
+                "BASE_URLS": "https://mcp.example.io, https://mcp.example.com,\n",
+                "MAX_REQUEST_BODY_BYTES": " 2048 ",
+                "SHUTDOWN_DELAY_SECONDS": "7.5",
+                "SHUTDOWN_DRAIN_SECONDS": "20",
+            }
+        )
+
+        assert serving.base_urls == (PRIMARY, ALIAS)
+        assert serving.max_request_body_bytes == 2048
+        assert serving.shutdown_delay_seconds == 7.5
+        assert serving.shutdown_drain_seconds == 20.0
+
+    def test_it_reads_os_environ_by_default(self, monkeypatch):
+        monkeypatch.setenv("BASE_URLS", PRIMARY)
+        assert ServingSettings.from_env().base_urls == (PRIMARY,)
+
+    @pytest.mark.parametrize(
+        "base_urls",
+        [
+            "https://a.example.com,https://b.example.com",
+            "https://a.example.com:8443/prefix",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+            "http://127.8.9.10",
+            "http://[::1]:8000",
+        ],
+    )
+    def test_accepted_base_urls(self, base_urls: str):
+        serving = ServingSettings.from_env({"BASE_URLS": base_urls})
+        assert ",".join(serving.base_urls) == base_urls
+
+    @pytest.mark.parametrize(
+        ("base_urls", "rule"),
+        [
+            ("http://a.example.com", "entry 1 must be an https:// URL"),
+            ("http://192.0.2.1:8000", "entry 1 must be an https:// URL"),
+            ("ftp://a.example.com", "entry 1 must be an https:// URL"),
+            ("a.example.com", "entry 1 must be an absolute URL with a hostname"),
+            ("https://", "entry 1 must be an absolute URL with a hostname"),
+            ("https://user:pw@a.example.com", "entry 1 must not carry a user name"),
+            ("https://a.example.com/?x=1", "entry 1 must not carry a query"),
+            ("https://a.example.com/#top", "entry 1 must not carry a query"),
+            ("https://a.example.com/?", "entry 1 must not carry a query"),
+            ("https://a.example.com:port", "entry 1 is not a URL"),
+            ("http://[::1", "entry 1 is not a URL"),
+            (
+                "https://a.example.com,https://A.example.com:8443",
+                "entries 1 and 2 share a hostname",
+            ),
+        ],
+    )
+    def test_refused_base_urls(self, base_urls: str, rule: str):
+        with pytest.raises(SettingsError) as refused:
+            ServingSettings.from_env({"BASE_URLS": base_urls})
+
+        (violation,) = refused.value.violations
+        assert violation.name == "BASE_URLS"
+        assert violation.rule.startswith(rule)
+        assert violation.value is None
+
+    def test_every_broken_entry_is_its_own_violation(self):
+        with pytest.raises(SettingsError) as refused:
+            ServingSettings.from_env(
+                {
+                    "BASE_URLS": (
+                        "https://a.example.com,http://b.example.com,"
+                        "https://user:hunter2@c.example.com,https://a.example.com/x"
+                    )
+                }
+            )
+
+        assert [violation.rule[:9] for violation in refused.value.violations] == [
+            "entry 2 m",
+            "entry 3 m",
+            "entries 1",
+        ]
+        # A URL with a password in it is named by its position only.
+        assert "hunter2" not in str(refused.value)
+        assert "c.example.com" not in str(refused.value)
+
+    @pytest.mark.parametrize(
+        ("name", "raw"),
+        [
+            ("MAX_REQUEST_BODY_BYTES", "0"),
+            ("MAX_REQUEST_BODY_BYTES", "1.5"),
+            ("MAX_REQUEST_BODY_BYTES", "1 MiB"),
+            ("SHUTDOWN_DELAY_SECONDS", "-0.1"),
+            ("SHUTDOWN_DELAY_SECONDS", "inf"),
+            ("SHUTDOWN_DELAY_SECONDS", "soon"),
+            ("SHUTDOWN_DRAIN_SECONDS", "0"),
+            ("SHUTDOWN_DRAIN_SECONDS", "nan"),
+        ],
+    )
+    def test_refused_numbers(self, name: str, raw: str):
+        with pytest.raises(SettingsError) as refused:
+            ServingSettings.from_env({name: raw})
+
+        (violation,) = refused.value.violations
+        assert violation.name == name
+
+    def test_construction_reports_every_violation_too(self):
+        with pytest.raises(SettingsError) as refused:
+            ServingSettings(
+                base_urls=["http://a.example.com"],  # ty: ignore[invalid-argument-type]
+                max_request_body_bytes=True,
+                shutdown_delay_seconds=-1,
+                shutdown_drain_seconds=0,
+            )
+
+        assert [violation.name for violation in refused.value.violations] == [
+            "BASE_URLS",
+            "MAX_REQUEST_BODY_BYTES",
+            "SHUTDOWN_DELAY_SECONDS",
+            "SHUTDOWN_DRAIN_SECONDS",
+        ]
+
+    def test_no_body_limit_of_its_own_by_direct_construction(self):
+        assert (
+            ServingSettings(max_request_body_bytes=None).max_request_body_bytes is None
+        )
+
+    def test_a_list_of_base_urls_becomes_a_tuple(self):
+        serving = ServingSettings(base_urls=[PRIMARY])  # ty: ignore[invalid-argument-type]
+        assert serving.base_urls == (PRIMARY,)
+        assert hash(serving)

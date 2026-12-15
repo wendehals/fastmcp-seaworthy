@@ -18,7 +18,14 @@
 from .clients import ClientAllowlist, DynamicClientRegistration, shorten_client_id
 from .hardening import OAuthHardening
 from .host_router import HostRouter, check_distinct_hosts, host_of, split_base_urls
-from .serve import AppWrapper, AuthFactory, build_host_router, serve_http
+from .serve import (
+    AppWrapper,
+    AuthFactory,
+    ServingSettings,
+    build_host_router,
+    serve_http,
+)
+from .settings import SettingsError, Violation, Violations
 from .storage import (
     DEFAULT_POSTGRES_TABLE,
     MIN_JWT_SIGNING_KEY_LENGTH,
@@ -41,9 +48,13 @@ __all__ = [
     "HostRouter",
     "OAuthHardening",
     "OAuthStateSettings",
+    "ServingSettings",
+    "SettingsError",
     "StoreBackend",
     "UpstreamSettings",
     "VerificationUnavailableMiddleware",
+    "Violation",
+    "Violations",
     "build_client_storage",
     "build_host_router",
     "check_distinct_hosts",

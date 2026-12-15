@@ -46,11 +46,13 @@ class TestValidation:
     ):
         """Without it the store's key follows the upstream client secret, whose
         rotation would strand everything stored."""
-        with pytest.raises(ValueError, match="requires JWT_SIGNING_KEY"):
+        with pytest.raises(
+            ValueError, match="JWT_SIGNING_KEY is required for STORE_BACKEND"
+        ):
             OAuthStateSettings(store_backend="dynamodb", store_dynamodb_table="t")
 
     def test_dynamodb_without_table_is_refused_naming_the_setting(self):
-        with pytest.raises(ValueError, match="requires STORE_DYNAMODB_TABLE"):
+        with pytest.raises(ValueError, match="STORE_DYNAMODB_TABLE is required"):
             OAuthStateSettings(jwt_signing_key=SIGNING_KEY, store_backend="dynamodb")
 
     def test_short_signing_key_is_refused_naming_its_length_not_the_key(self):

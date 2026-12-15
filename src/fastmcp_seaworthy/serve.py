@@ -12,9 +12,14 @@ that adds a hostname later changes configuration, not code paths.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
-from collections.abc import Callable, Sequence
+import math
+import os
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 import fastmcp
 import uvicorn
@@ -22,6 +27,7 @@ from fastmcp.server.http import create_streamable_http_app
 from fastmcp.utilities.logging import temporary_log_level
 
 from .host_router import HostRouter, check_distinct_hosts
+from .settings import SettingsError, Violations
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -42,6 +48,209 @@ construction and advertises it everywhere -- resource metadata,
 authorization-server metadata, the IdP ``redirect_uri``, minted token claims.
 Returning ``None`` serves that hostname unauthenticated.
 """
+
+
+DEFAULT_MAX_REQUEST_BODY_BYTES = 1024 * 1024
+"""``MAX_REQUEST_BODY_BYTES`` when unset: 1 MiB, a quarter of the MCP SDK's own
+default. A tool call's arguments are JSON a model wrote, which stays far
+below it; a server whose tools take larger inputs raises it."""
+
+DEFAULT_SHUTDOWN_DRAIN_SECONDS = 25.0
+"""``SHUTDOWN_DRAIN_SECONDS`` when unset: it leaves five of the 30 seconds
+Kubernetes waits by default before it kills a pod."""
+
+
+def _is_loopback(hostname: str) -> bool:
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_base_url(position: int, entry: str) -> str:
+    """Refuse a ``BASE_URLS`` entry a server should not be published under.
+
+    Returns the entry's hostname. The violation names the entry's position,
+    never the entry, which may carry a password.
+    """
+
+    def refused(what: str) -> SettingsError:
+        return SettingsError.of("BASE_URLS", f"entry {position} {what}")
+
+    try:
+        parts = urlsplit(entry)
+        hostname = parts.hostname
+        _ = parts.port  # raises for a port that is not a number
+    except ValueError:
+        raise refused("is not a URL") from None
+    if not parts.scheme or not hostname:
+        raise refused("must be an absolute URL with a hostname, such as https://host")
+    if "@" in parts.netloc:
+        raise refused("must not carry a user name or password")
+    hostname = hostname.lower()
+    if parts.scheme != "https" and not (
+        parts.scheme == "http" and _is_loopback(hostname)
+    ):
+        raise refused(
+            "must be an https:// URL; http:// is accepted for localhost, "
+            "127.0.0.0/8 and ::1 only"
+        )
+    if parts.query or parts.fragment or entry.endswith(("?", "#")):
+        raise refused("must not carry a query or fragment")
+    return hostname
+
+
+def _parse_seconds(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = env.get(name)
+    if not raw:
+        return default
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        seconds = math.nan
+    if not math.isfinite(seconds):
+        raise SettingsError.of(name, "must be a number of seconds", raw)
+    return seconds
+
+
+@dataclass(frozen=True)
+class ServingSettings:
+    """Where the server is published and how it takes requests and shuts down.
+
+    Read the values with :meth:`from_env` and hand them to :func:`serve_http`::
+
+        serving = ServingSettings.from_env()
+        await serve_http(
+            server,
+            serving.base_urls or ["http://localhost:8000"],
+            auth_for,
+            max_request_body_size=serving.max_request_body_bytes,
+        )
+
+    Attributes:
+        base_urls: The public base URLs, canonical first. Empty when unset:
+            what the server is served under then is the caller's decision, a
+            local-development default for instance; :func:`serve_http` itself
+            refuses an empty list. Each entry is an absolute URL with a
+            hostname and without user name, password, query or fragment; its
+            scheme is ``https``, or ``http`` for ``localhost``, an address in
+            ``127.0.0.0/8`` or ``::1``; no two entries share a hostname.
+        max_request_body_bytes: Largest request body the MCP endpoint accepts,
+            for ``serve_http(max_request_body_size=...)``. ``None``, which only
+            direct construction yields, keeps FastMCP's default.
+        shutdown_delay_seconds: How long the server keeps accepting requests
+            after a termination signal before it closes its listener.
+        shutdown_drain_seconds: How long requests in flight get to finish
+            once the listener is closed.
+
+    Raises:
+        SettingsError: From construction, a ``ValueError`` naming every
+            violation, each broken base URL by its position.
+    """
+
+    base_urls: tuple[str, ...] = ()
+    max_request_body_bytes: int | None = DEFAULT_MAX_REQUEST_BODY_BYTES
+    shutdown_delay_seconds: float = 0.0
+    shutdown_drain_seconds: float = DEFAULT_SHUTDOWN_DRAIN_SECONDS
+
+    def __post_init__(self) -> None:
+        # A list would make the frozen dataclass unhashable and mutable from
+        # outside; normalize it here rather than reject it.
+        object.__setattr__(self, "base_urls", tuple(self.base_urls))
+        found = Violations()
+        first_with: dict[str, int] = {}
+        for position, entry in enumerate(self.base_urls, start=1):
+            with found.collect():
+                hostname = _check_base_url(position, entry)
+                if hostname in first_with:
+                    found.add(
+                        "BASE_URLS",
+                        f"entries {first_with[hostname]} and {position} share a "
+                        "hostname; the Host header cannot distinguish them",
+                    )
+                first_with.setdefault(hostname, position)
+        limit = self.max_request_body_bytes
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+        ):
+            found.add(
+                "MAX_REQUEST_BODY_BYTES",
+                "must be a whole number of 1 or more",
+                str(limit),
+            )
+        for name, seconds, low_is_valid in (
+            ("SHUTDOWN_DELAY_SECONDS", self.shutdown_delay_seconds, True),
+            ("SHUTDOWN_DRAIN_SECONDS", self.shutdown_drain_seconds, False),
+        ):
+            valid = (
+                not isinstance(seconds, bool)
+                and isinstance(seconds, (int, float))
+                and math.isfinite(seconds)
+                and (seconds >= 0 if low_is_valid else seconds > 0)
+            )
+            if not valid:
+                rule = "0 or more" if low_is_valid else "above 0"
+                found.add(name, f"must be a number of seconds, {rule}", str(seconds))
+        found.raise_if_any()
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> ServingSettings:
+        """Read the settings from the environment, the same way in every consumer.
+
+        ============================  ==========================================
+        Variable                      Attribute (default)
+        ============================  ==========================================
+        ``BASE_URLS``                 ``base_urls`` (empty)
+        ``MAX_REQUEST_BODY_BYTES``    ``max_request_body_bytes`` (1048576)
+        ``SHUTDOWN_DELAY_SECONDS``    ``shutdown_delay_seconds`` (0)
+        ``SHUTDOWN_DRAIN_SECONDS``    ``shutdown_drain_seconds`` (25)
+        ============================  ==========================================
+
+        ``BASE_URLS`` is a comma-separated list; blank entries are dropped, so
+        a trailing comma or a line continuation does no harm. Empty values
+        count as unset.
+
+        Args:
+            environ: Where to read from. Defaults to ``os.environ``.
+
+        Raises:
+            SettingsError: A ``ValueError`` naming every violation, not only
+                the first.
+        """
+        env = os.environ if environ is None else environ
+        found = Violations()
+        # A value that cannot be parsed leaves the default in place, so the
+        # other values are still checked.
+        values: dict[str, Any] = {
+            "base_urls": tuple(
+                entry
+                for entry in (
+                    raw.strip() for raw in (env.get("BASE_URLS") or "").split(",")
+                )
+                if entry
+            )
+        }
+        raw_limit = env.get("MAX_REQUEST_BODY_BYTES")
+        if raw_limit:
+            try:
+                values["max_request_body_bytes"] = int(raw_limit.strip())
+            except ValueError:
+                found.add(
+                    "MAX_REQUEST_BODY_BYTES",
+                    "must be a whole number of 1 or more",
+                    raw_limit,
+                )
+        for attribute, variable in (
+            ("shutdown_delay_seconds", "SHUTDOWN_DELAY_SECONDS"),
+            ("shutdown_drain_seconds", "SHUTDOWN_DRAIN_SECONDS"),
+        ):
+            with found.collect():
+                values[attribute] = _parse_seconds(
+                    env, variable, getattr(cls, attribute)
+                )
+        return found.finish(lambda: cls(**values))
 
 
 AppWrapper = Callable[["ASGIApp"], "ASGIApp"]

@@ -21,6 +21,9 @@ import pytest
 from fastmcp_seaworthy.settings import (
     SETTINGS,
     Setting,
+    SettingsError,
+    Violation,
+    Violations,
     attribute_of,
     markdown_table,
     reads,
@@ -39,6 +42,10 @@ POSTGRES_URL = "postgresql://user:password@db.example.com:5432/appdb"
 READERS = sorted({entry.reader for entry in SETTINGS})
 
 INVALID: dict[str, dict[str, str]] = {
+    "BASE_URLS": {"BASE_URLS": "http://mcp.example.com"},
+    "MAX_REQUEST_BODY_BYTES": {"MAX_REQUEST_BODY_BYTES": "0"},
+    "SHUTDOWN_DELAY_SECONDS": {"SHUTDOWN_DELAY_SECONDS": "-1"},
+    "SHUTDOWN_DRAIN_SECONDS": {"SHUTDOWN_DRAIN_SECONDS": "0"},
     "JWT_SIGNING_KEY": {"JWT_SIGNING_KEY": "too-short"},
     "STORE_BACKEND": {"STORE_BACKEND": "s3"},
     "STORE_DYNAMODB_TABLE": {
@@ -169,6 +176,235 @@ class TestCatalog:
         assert environment[entry.name] not in str(refused.value)
         if entry.name in SECRET_PARTS:
             assert SECRET_PARTS[entry.name] not in str(refused.value)
+
+
+SEVERAL_INVALID: dict[str, dict[str, str]] = {
+    "fastmcp_seaworthy.serve.ServingSettings.from_env": {
+        "SHUTDOWN_DRAIN_SECONDS": "soon",
+        "BASE_URLS": "http://mcp.example.com,https://mcp.example.io",
+        "MAX_REQUEST_BODY_BYTES": "-5",
+        "SHUTDOWN_DELAY_SECONDS": "-1",
+    },
+    "fastmcp_seaworthy.storage.OAuthStateSettings.from_env": {
+        "STORE_POSTGRES_AUTO_CREATE": "maybe",
+        "STORE_POSTGRES_TABLE": "Not-A-Table",
+        "STORE_POSTGRES_URL": "mysql://user:p@ss@db.example.com/appdb",
+        "STORE_DYNAMODB_AUTO_CREATE": "maybe",
+        "STORE_BACKEND": "postgres",
+        "JWT_SIGNING_KEY": "too-short",
+    },
+    "fastmcp_seaworthy.clients.ClientAllowlist.from_env": {
+        "DCR_QUOTA_WINDOW_SECONDS": "0",
+        "DCR_MAX_REGISTRATIONS": "many",
+        "DCR_ENABLED": "sometimes",
+        "ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS": "http://localhost:*",
+    },
+    "fastmcp_seaworthy.hardening.OAuthHardening.from_env": {
+        "OAUTH_RATE_LIMIT_WINDOW_SECONDS": "0",
+        "OAUTH_MAX_PENDING_AUTHORIZATIONS": "ten",
+        "OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS": "901",
+    },
+    "fastmcp_seaworthy.upstream.UpstreamSettings.from_env": {
+        "UPSTREAM_AUDIENCE": "cognito-client-id",
+        "UPSTREAM_ISSUER_URL": "http://idp.example.com/pool",
+        "UPSTREAM_PROVIDER": "cognito",
+    },
+}
+"""An environment with several refused values per reader, written out of
+catalog order. Every variable in it is at fault, except the selectors below."""
+
+SELECTORS = {"STORE_BACKEND", "UPSTREAM_PROVIDER"}
+"""Valid in :data:`SEVERAL_INVALID`: they select whose rules the others break."""
+
+ALSO_REFUSED = {
+    "fastmcp_seaworthy.upstream.UpstreamSettings.from_env": {
+        # Missing rather than wrong, which the environment cannot show.
+        "UPSTREAM_CLIENT_ID",
+        "UPSTREAM_CLIENT_SECRET",
+    },
+}
+
+
+class TestEveryViolationAtOnce:
+    """An operator with three typos needs one restart, not three."""
+
+    def test_every_reader_is_covered(self):
+        assert set(SEVERAL_INVALID) == set(READERS)
+
+    @pytest.mark.parametrize("reader", READERS)
+    def test_a_reader_reports_all_its_violations_in_catalog_order(self, reader):
+        environment = SEVERAL_INVALID[reader]
+        with pytest.raises(SettingsError) as refused:
+            resolve(reader)(environment)
+
+        named = [violation.name for violation in refused.value.violations]
+        catalog = [entry.name for entry in SETTINGS]
+        expected = (set(environment) - SELECTORS) | ALSO_REFUSED.get(reader, set())
+        assert set(named) == expected
+        assert named == sorted(named, key=catalog.index)
+        assert len(named) >= 2
+
+    @pytest.mark.parametrize("reader", READERS)
+    def test_the_message_has_one_line_per_violation(self, reader):
+        with pytest.raises(SettingsError) as refused:
+            resolve(reader)(SEVERAL_INVALID[reader])
+
+        lines = str(refused.value).splitlines()
+        assert lines == [str(violation) for violation in refused.value.violations]
+        for line, violation in zip(lines, refused.value.violations):
+            assert line.startswith(f"{violation.name} {violation.rule}")
+
+    def test_it_is_still_a_value_error(self):
+        with pytest.raises(ValueError, match="STORE_BACKEND"):
+            resolve(setting("STORE_BACKEND").reader)(INVALID["STORE_BACKEND"])
+
+    @pytest.mark.parametrize(
+        "entry",
+        [entry for entry in SETTINGS if entry.secret],
+        ids=lambda entry: entry.name,
+    )
+    def test_a_secret_is_in_no_violation(self, entry: Setting):
+        environment = {
+            **SEVERAL_INVALID[entry.reader],
+            **INVALID[entry.name],
+        }
+        with pytest.raises(SettingsError) as refused:
+            resolve(entry.reader)(environment)
+
+        secret = environment[entry.name]
+        for violation in refused.value.violations:
+            assert secret not in str(violation)
+            assert secret not in (violation.value or "")
+            if violation.name == entry.name:
+                assert violation.value is None
+        assert SECRET_PARTS.get(entry.name, secret) not in str(refused.value)
+
+    def test_a_bad_flag_does_not_hide_the_settings_read_with_it(self):
+        """The flag's backend is still configured: only the flag is at fault,
+        not the URL read next to it."""
+        with pytest.raises(SettingsError) as refused:
+            resolve(setting("STORE_BACKEND").reader)(
+                {
+                    "STORE_BACKEND": "postgres",
+                    "JWT_SIGNING_KEY": SIGNING_KEY,
+                    "STORE_POSTGRES_URL": POSTGRES_URL,
+                    "STORE_POSTGRES_AUTO_CREATE": "maybe",
+                }
+            )
+
+        assert [violation.name for violation in refused.value.violations] == [
+            "STORE_POSTGRES_AUTO_CREATE"
+        ]
+
+
+class TestSettingsError:
+    def test_violation_text(self):
+        assert str(Violation("A", "must be set")) == "A must be set"
+        assert str(Violation("A", "must be 1", "2")) == "A must be 1 -- got '2'"
+
+    def test_violations_are_ordered_by_the_catalog_then_as_given(self):
+        error = SettingsError(
+            [
+                Violation("MY_SECOND", "must be set"),
+                Violation("STORE_BACKEND", "must be file"),
+                Violation("MY_FIRST", "must be set"),
+                Violation("BASE_URLS", "entry 1 is not a URL"),
+            ]
+        )
+        assert [violation.name for violation in error.violations] == [
+            "BASE_URLS",
+            "STORE_BACKEND",
+            "MY_SECOND",
+            "MY_FIRST",
+        ]
+
+    def test_a_repeated_violation_is_reported_once(self):
+        error = SettingsError([Violation("A", "must be set")] * 2)
+        assert error.violations == (Violation("A", "must be set"),)
+
+    def test_the_value_of_a_catalogued_secret_is_dropped(self):
+        error = SettingsError(
+            [Violation("JWT_SIGNING_KEY", "must be longer", "hunter2")]
+        )
+        assert error.violations == (Violation("JWT_SIGNING_KEY", "must be longer"),)
+        assert "hunter2" not in str(error)
+
+    def test_a_downstream_catalog_gives_order_and_secrets(self):
+        catalog = (
+            *SETTINGS,
+            Setting("MY_TOKEN", "r", "token", None, "v", "d", secret=True),
+            Setting("MY_GREETING", "r", "greeting", "hello", "v", "d"),
+        )
+        error = SettingsError(
+            [
+                Violation("MY_GREETING", "must not be empty", ""),
+                Violation("MY_TOKEN", "must be longer", "hunter2"),
+            ],
+            settings=catalog,
+        )
+        assert error.violations == (
+            Violation("MY_TOKEN", "must be longer"),
+            Violation("MY_GREETING", "must not be empty", ""),
+        )
+
+    def test_of_builds_an_error_with_one_violation(self):
+        error = SettingsError.of("A", "must be 1", "2")
+        assert error.violations == (Violation("A", "must be 1", "2"),)
+
+
+class TestViolations:
+    def test_nothing_collected_raises_nothing(self):
+        found = Violations()
+        with found.collect():
+            pass
+        found.raise_if_any()
+        assert not found
+        assert found.finish(lambda: "built") == "built"
+
+    def test_several_readers_report_together(self):
+        """What the module docstring shows a downstream server."""
+        found = Violations()
+        with found.collect():
+            resolve(setting("STORE_BACKEND").reader)(INVALID["STORE_BACKEND"])
+        with found.collect():
+            resolve(setting("DCR_ENABLED").reader)(INVALID["DCR_ENABLED"])
+        found.add("MY_SERVER_GREETING", "must not be empty")
+
+        assert found
+        with pytest.raises(SettingsError) as refused:
+            found.raise_if_any()
+        assert [violation.name for violation in refused.value.violations] == [
+            "STORE_BACKEND",
+            "DCR_ENABLED",
+            "MY_SERVER_GREETING",
+        ]
+        assert [violation.name for violation in found] == [
+            "STORE_BACKEND",
+            "DCR_ENABLED",
+            "MY_SERVER_GREETING",
+        ]
+
+    def test_other_errors_pass_through(self):
+        found = Violations()
+        with pytest.raises(KeyError), found.collect():
+            raise KeyError("not a settings error")
+
+    def test_finish_adds_what_the_build_refuses(self):
+        found = Violations()
+        found.add("A", "must be set")
+
+        def build():
+            raise SettingsError.of("B", "must be set")
+
+        with pytest.raises(SettingsError) as refused:
+            found.finish(build)
+        assert [violation.name for violation in refused.value.violations] == ["A", "B"]
+
+    def test_finish_does_not_return_what_was_built_after_a_violation(self):
+        found = Violations()
+        found.add("A", "must be set")
+        with pytest.raises(SettingsError):
+            found.finish(lambda: "built")
 
 
 class TestHelpers:

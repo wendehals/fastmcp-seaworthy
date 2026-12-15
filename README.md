@@ -33,6 +33,7 @@ server that uses it.
 - [API Reference](#api-reference)
   - [`serve_http`](#serve_http)
   - [`build_host_router`](#build_host_router)
+  - [`ServingSettings`](#servingsettings)
   - [`OAuthStateSettings`](#oauthstatesettings)
   - [`build_client_storage`](#build_client_storage)
   - [`ClientStorage`](#clientstorage)
@@ -105,7 +106,7 @@ import os
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.aws import AWSCognitoProvider
-from fastmcp_seaworthy import serve_http, split_base_urls
+from fastmcp_seaworthy import ServingSettings, serve_http
 
 # No auth= here: it is supplied per hostname below.
 mcp = FastMCP(name="my-server")
@@ -121,17 +122,27 @@ def auth_for(base_url: str) -> AWSCognitoProvider:
     )
 
 
+# BASE_URLS, e.g. "https://mcp.example.io,https://mcp.example.com"
+serving = ServingSettings.from_env()
+
 asyncio.run(
     serve_http(
         mcp,
-        # e.g. "https://mcp.example.io,https://mcp.example.com"
-        split_base_urls(os.environ["BASE_URLS"]),
+        serving.base_urls or ["http://localhost:8080"],
         auth_for,
         host="0.0.0.0",
         port=8080,
+        max_request_body_size=serving.max_request_body_bytes,
     )
 )
 ```
+
+`ServingSettings.from_env()` reads `BASE_URLS` and refuses an entry a server
+should not be published under: one that is not an absolute `https://` URL
+(`http://` is accepted for `localhost`, `127.0.0.0/8` and `::1`), one with a
+user name, password, query or fragment, and two entries with the same
+hostname. Unset, `base_urls` is empty and the server picks what to serve
+under, as the local default above does.
 
 The first base URL is **canonical**: it answers requests with no or an unknown
 `Host` header, such as container health probes addressing the pod IP. Register
@@ -611,13 +622,31 @@ asyncio.run(main())
 
 ### Environment variables
 
-Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`,
+Read by `OAuthStateSettings.from_env()`, except `BASE_URLS`,
+`MAX_REQUEST_BODY_BYTES` and the `SHUTDOWN_*` variables, which
+`ServingSettings.from_env()` reads, `ALLOWED_CLIENT_IDS`,
 `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` and the `DCR_*` variables, which
 `ClientAllowlist.from_env()` reads, the `OAUTH_*` variables, which
 `OAuthHardening.from_env()` reads, and the `UPSTREAM_*` variables, which
-`UpstreamSettings.from_env()` reads. Empty values count as unset. A value
-the reader refuses stops the server at startup, with an error that names the
-variable.
+`UpstreamSettings.from_env()` reads. Empty values count as unset.
+
+A value a reader refuses stops the server at startup. Each reader checks all
+its variables before it raises, so its error, a `SettingsError`, lists every
+refused value at once, one per line, naming the variable and what it must be.
+To report the violations of several readers together, collect them:
+
+```python
+from fastmcp_seaworthy import Violations
+
+found = Violations()
+with found.collect():
+    serving = ServingSettings.from_env()
+with found.collect():
+    state = OAuthStateSettings.from_env()
+with found.collect():
+    hardening = OAuthHardening.from_env()
+found.raise_if_any()  # one SettingsError with everything refused
+```
 
 The Secret column marks the variables whose values are secrets: take them from
 a secret store, never from a plain configuration file such as a Kubernetes
@@ -631,6 +660,10 @@ a downstream package can extend with settings of its own (see
 
 | Variable | Default | Secret | Valid values | Description |
 | --- | --- | --- | --- | --- |
+| `BASE_URLS` | unset | no | absolute `https://` URLs, separated by commas; `http://` only for `localhost`, `127.0.0.0/8` and `::1`; no user name, password, query or fragment; one hostname each | The public base URLs the server is served under, canonical first (see [Serving several hostnames](#serving-several-hostnames)). Unset, the server decides what to serve under, for local development for instance; `serve_http` itself needs at least one. |
+| `MAX_REQUEST_BODY_BYTES` | `1048576` (1 MiB) | no | `1` or more | Largest request body the MCP endpoint accepts, for `serve_http(max_request_body_size=...)`; a larger one gets `413`. The OAuth routes have their own limit, `OAUTH_MAX_REQUEST_BODY_BYTES`. |
+| `SHUTDOWN_DELAY_SECONDS` | `0` | no | a number, `0` or more | Seconds the server keeps accepting requests after a termination signal, before it closes its listener. On Kubernetes, the time until the pod has left the Service endpoints. |
+| `SHUTDOWN_DRAIN_SECONDS` | `25` | no | a number above `0` | Seconds requests in flight get to finish once the listener is closed; those still running then are cancelled. Delay and drain together must stay below the time the platform waits before it kills the process (30 seconds by default on Kubernetes). |
 | `JWT_SIGNING_KEY` | unset | yes | at least 32 characters | Secret the server signs its tokens with and derives the store's encryption key from, e.g. from `secrets.token_urlsafe(32)`. Keep it in a secret store and stable across deployments. Unset, FastMCP derives both from the upstream client secret. Required with any `STORE_BACKEND` other than `file`. |
 | `STORE_BACKEND` | `file` | no | `file`, `dynamodb`, `postgres` | Where the OAuth state lives: FastMCP's own encrypted file store, a DynamoDB table or a PostgreSQL table. An unknown value is an error, not a fallback to `file`. |
 | `STORE_DYNAMODB_TABLE` | unset | no | a table name | DynamoDB table name. Required for `STORE_BACKEND=dynamodb`. |
@@ -798,11 +831,26 @@ if the server lifespan must outlive the router, as `serve_http` does.
 `max_request_body_size` is the same limit as in `serve_http`; a value below 1
 or one that is not a whole number raises `ValueError`.
 
+### `ServingSettings`
+
+`ServingSettings(base_urls=(), max_request_body_bytes=1048576, shutdown_delay_seconds=0.0, shutdown_drain_seconds=25.0)`
+— where the server is published and how it takes requests and shuts down, for
+the keywords of `serve_http`. Frozen dataclass; construction raises
+`SettingsError` for a base URL that breaks the rule above, naming its position
+but not the URL, and for a number out of range.
+
+| Member | Description |
+| --- | --- |
+| `from_env(environ=None)` | Class method; reads `BASE_URLS`, `MAX_REQUEST_BODY_BYTES`, `SHUTDOWN_DELAY_SECONDS` and `SHUTDOWN_DRAIN_SECONDS` from `environ`, default `os.environ` |
+| `base_urls` | The public base URLs, canonical first; empty when `BASE_URLS` is unset |
+| `max_request_body_bytes` | For `serve_http(max_request_body_size=...)`; `None`, by direct construction only, keeps FastMCP's default |
+| `shutdown_delay_seconds`, `shutdown_drain_seconds` | How long the server keeps accepting requests after a termination signal, and how long requests in flight then get to finish |
+
 ### `OAuthStateSettings`
 
 `OAuthStateSettings(jwt_signing_key=None, store_backend="file", store_dynamodb_table=None, store_dynamodb_region=None, store_dynamodb_auto_create=False, store_postgres_url=None, store_postgres_table=None, store_postgres_auto_create=False)`
 — the signing key and the store an `OAuthProxy` keeps its state in. Frozen
-dataclass; construction raises `ValueError` for a signing key shorter than
+dataclass; construction raises `SettingsError` for a signing key shorter than
 `MIN_JWT_SIGNING_KEY_LENGTH` (32), a combination the server could not keep
 readable, a PostgreSQL URL asyncpg would misread or an invalid PostgreSQL
 table name. The two secrets, `jwt_signing_key` and `store_postgres_url`, are
@@ -840,7 +888,7 @@ Returned by `build_client_storage`.
 `ClientAllowlist(client_ids=(), upstream_client_redirect_uris=(), registration=DynamicClientRegistration())`
 — the OAuth clients an `OAuthProxy` accepts, or every client when empty, the
 redirect URIs allowed for the upstream `client_id`, and the DCR policy.
-Frozen dataclass; construction raises `ValueError`, naming the entry's
+Frozen dataclass; construction raises `SettingsError`, naming the entry's
 position but not the entry, for a malformed entry, for redirect URIs without
 any client ID, and for client IDs together with `registration.enabled=True`.
 
@@ -858,7 +906,7 @@ any client ID, and for client IDs together with `registration.enabled=True`.
 `DynamicClientRegistration(enabled=None, max_registrations_per_ip=10, max_registrations=100, quota_window_seconds=3600, unused_registration_ttl_seconds=2592000)`
 — whether an `OAuthProxy` offers DCR (`None` for `auto`) and its limits while
 it does; see [DCR clients](#dcr-clients). Frozen dataclass; construction
-raises `ValueError` for a negative count or a window that is not positive.
+raises `SettingsError` for a negative count or a window that is not positive.
 
 | Member | Description |
 | --- | --- |
@@ -871,7 +919,7 @@ raises `ValueError` for a negative count or a window that is not positive.
 `OAuthHardening(access_token_expiry_seconds=900, authorization_code_expiry_seconds=60, refresh_grace_seconds=5, max_request_body_bytes=65536, max_pending_authorizations=10, max_token_requests_per_ip=60, rate_limit_window_seconds=60)`
 — lifetimes, refresh ledger, revocation and request limits of an
 `OAuthProxy`; see [Hardening the token state](#hardening-the-token-state).
-Frozen dataclass; construction raises `ValueError`, naming the environment
+Frozen dataclass; construction raises `SettingsError`, naming the environment
 variable, for a value out of its range.
 
 | Member | Description |
@@ -885,7 +933,7 @@ variable, for a value out of its range.
 `UpstreamSettings(provider=None, issuer_url=None, client_id=None, client_secret=None, required_scopes=(), audience=None)`
 — the upstream identity provider and the app registered at it; see
 [Choosing the upstream IdP](#choosing-the-upstream-idp). Frozen dataclass;
-construction raises `ValueError`, naming the environment variable, for an
+construction raises `SettingsError`, naming the environment variable, for an
 unknown provider, a setting without a provider, or one the provider cannot
 use. `client_secret` is left out of `repr()` and every error message.
 
@@ -909,7 +957,8 @@ The catalog of every environment variable above, from which the table in
 [Environment variables](#environment-variables) is generated
 (`python -m fastmcp_seaworthy.settings`). Tests hold each reader to it: a
 reader asks for exactly its catalogued variables, an unset variable yields the
-catalogued default, and a refused value names its variable.
+catalogued default, a refused value names its variable, and several refused
+values are reported in one error.
 
 | Member | Description |
 | --- | --- |
@@ -919,6 +968,9 @@ catalogued default, and a refused value names its variable.
 | `reads(from_env, environ=None)` | Returns the variables `from_env` asks for, called with `environ` (default empty), so a downstream package can hold its own readers to its catalog entries. Raises `TypeError` for a reader that iterates the environment instead of asking by name |
 | `setting(name, settings=SETTINGS)` | Returns the entry of `name`; raises `KeyError` for one not catalogued |
 | `attribute_of(obj, setting)` | Follows `setting.attribute` on the object its reader returned |
+| `Violation(name, rule, value=None)` | One refused value: the variable, what it must be, worded to follow the name, and the value, which is `None` for a secret. `str()` gives `NAME rule -- got 'value'`. Frozen dataclass |
+| `SettingsError(violations, *, settings=None)` | What every reader raises: a `ValueError` whose `violations` holds each `Violation`, in catalog order, and whose message lists them one per line. The value of a catalogued secret is dropped. `settings` is the catalog for order and secrets, default `SETTINGS`; `SettingsError.of(name, rule, value=None)` builds one with a single violation |
+| `Violations()` | Collects violations to raise them as one error: `with found.collect():` keeps those of a `SettingsError` raised in the block, `found.add(name, rule, value=None)` records one, `found.raise_if_any()` raises a `SettingsError` if there are any, and `found.finish(build)` returns `build()` unless it or anything before was refused |
 
 ### `HostRouter`
 

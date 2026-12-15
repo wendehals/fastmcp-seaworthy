@@ -679,7 +679,8 @@ class TestSettings:
             UpstreamSettings.from_env(
                 {"UPSTREAM_CLIENT_ID": "id", "UPSTREAM_AUDIENCE": "aud"}
             )
-        assert "UPSTREAM_CLIENT_ID, UPSTREAM_AUDIENCE set" in str(refused.value)
+        assert "UPSTREAM_PROVIDER must be one of" in str(refused.value)
+        assert "UPSTREAM_CLIENT_ID, UPSTREAM_AUDIENCE are set" in str(refused.value)
 
     def test_the_secret_stays_out_of_the_repr(self):
         settings = UpstreamSettings.from_env(IDPS[0].environment)
@@ -755,7 +756,7 @@ class TestSettings:
     def test_cognito_without_a_client_secret_is_refused(self):
         environment = dict(IDPS[0].environment)
         del environment["UPSTREAM_CLIENT_SECRET"]
-        with pytest.raises(ValueError, match="requires UPSTREAM_CLIENT_SECRET"):
+        with pytest.raises(ValueError, match="UPSTREAM_CLIENT_SECRET is required"):
             UpstreamSettings.from_env(environment)
 
     def test_the_entra_preset_refuses_an_issuer_of_another_idp(self):

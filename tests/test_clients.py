@@ -633,11 +633,17 @@ class TestAllowlistAndRegistrationCombinations:
                 await provider.register_client(dcr_client("dcr-client"))
 
     def test_allowlist_with_dcr_true_is_a_startup_error(self):
-        with pytest.raises(ValueError, match="DCR_ENABLED=true cannot be combined"):
+        with pytest.raises(
+            ValueError,
+            match="DCR_ENABLED must not be true together with ALLOWED_CLIENT_IDS",
+        ):
             ClientAllowlist((CLAUDE,), registration=policy(enabled=True))
 
     def test_allowlist_with_dcr_true_from_env_is_a_startup_error(self):
-        with pytest.raises(ValueError, match="DCR_ENABLED=true cannot be combined"):
+        with pytest.raises(
+            ValueError,
+            match="DCR_ENABLED must not be true together with ALLOWED_CLIENT_IDS",
+        ):
             ClientAllowlist.from_env(
                 {"ALLOWED_CLIENT_IDS": CLAUDE, "DCR_ENABLED": "true"}
             )
