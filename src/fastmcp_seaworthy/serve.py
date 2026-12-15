@@ -308,7 +308,9 @@ ShutdownCallback = Callable[[int], "Awaitable[None] | None"]
 """Called with the signal number when the first termination signal arrives.
 
 May be a plain function or return an awaitable, which is awaited before the
-shutdown delay starts.
+shutdown delay starts. It must return promptly: nothing bounds the wait, so
+the shutdown goes no further until it has returned -- or a second signal
+forces the end.
 """
 
 DEFAULT_DRAIN_TIMEOUT = 2.0
@@ -325,7 +327,10 @@ class ServeOutcome:
             stopped for another reason.
         cancelled_requests: Requests that were still running when serving
             ended and were cancelled: at the end of the drain period, or by a
-            second signal. An event stream a client holds open is a request.
+            second signal. An event stream a client merely holds open is
+            ended when the listener closes and is not counted -- by
+            sse-starlette, from 3.2 on; with an older one it lasts the whole
+            drain period and is counted here.
         forced: A second signal ended serving during the shutdown delay or
             the drain period. A caller usually maps this to a failure exit
             status.
@@ -364,14 +369,16 @@ class _Server(uvicorn.Server):
         self._shutdown_delay = shutdown_delay
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closing: asyncio.Task[None] | None = None
+        self._forcing: asyncio.Task[None] | None = None
 
     async def serve(self, sockets: list[socket.socket] | None = None) -> None:
         self._loop = asyncio.get_running_loop()
         try:
             await super().serve(sockets)
         finally:
-            if self._closing is not None and not self._closing.done():
-                self._closing.cancel()
+            for task in (self._closing, self._forcing):
+                if task is not None and not task.done():
+                    task.cancel()
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:
         # Runs as a signal handler: it only sets flags and hands the rest to
@@ -387,19 +394,29 @@ class _Server(uvicorn.Server):
         self.force_exit = True
         self.should_exit = True
         if self._loop is not None:
-            self._loop.call_soon_threadsafe(self._abort_connections)
+            self._loop.call_soon_threadsafe(self._begin_forcing)
 
-    def _abort_connections(self) -> None:
+    def _begin_forcing(self) -> None:
+        if self._forcing is None:
+            self._forcing = asyncio.ensure_future(self._abort_connections())
+
+    async def _abort_connections(self) -> None:
         """Drop the connections still open, so a forced end does not wait.
 
         uvicorn's forced exit skips waiting for requests, but then waits for
         its listeners to close, which on Python 3.12 and later lasts until
         every connection is gone -- as long as a client cares to keep one.
+
+        Repeated until serving has ended: during the shutdown delay the
+        listeners stay open until uvicorn notices the forced exit, and a
+        connection accepted in between would be waited for all the same.
         """
-        for connection in list(self.server_state.connections):
-            transport = getattr(connection, "transport", None)
-            if transport is not None:
-                transport.abort()
+        while True:
+            for connection in list(self.server_state.connections):
+                transport = getattr(connection, "transport", None)
+                if transport is not None:
+                    transport.abort()
+            await asyncio.sleep(0.01)
 
     def _begin_closing(self) -> None:
         self._closing = asyncio.ensure_future(self._close_after_delay())
@@ -947,8 +964,10 @@ async def serve_http(
         on_shutdown_requested: Called with the signal number when the first
             termination signal arrives, before anything closes; awaited if it
             returns an awaitable. The place to report "not ready", so the
-            platform stops sending traffic. An exception in it is logged and
-            does not stop the shutdown.
+            platform stops sending traffic. It must return promptly: nothing
+            bounds the wait, and the shutdown goes no further until it has
+            returned or a second signal forces the end. An exception in it is
+            logged and does not stop the shutdown.
         shutdown_delay: Seconds the server keeps accepting and serving new
             requests after the first signal, before it closes its listener.
             On Kubernetes a pod that receives ``SIGTERM`` leaves the Service

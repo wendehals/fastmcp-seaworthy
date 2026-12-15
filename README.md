@@ -212,13 +212,18 @@ a moment later, so a server that closes its listener at once refuses requests
 that are still being routed to it. `serve_http` shuts down in steps instead:
 
 1. The first `SIGTERM` or `SIGINT` calls `on_shutdown_requested(signal)`, the
-   place to make a readiness probe report "not ready". The listener stays open
+   place to make a readiness probe report "not ready". It must return
+   promptly: the shutdown goes no further until it has. The listener stays open
    and new requests are served for `shutdown_delay` seconds
    (`SHUTDOWN_DELAY_SECONDS`).
 2. Then the listener closes, and the requests in flight get `drain_timeout`
    seconds to finish (`SHUTDOWN_DRAIN_SECONDS`).
 3. Requests still running at the end of the drain period are cancelled. Their
    number is logged once as a warning, without anything of the requests.
+   An event stream a client merely holds open is not among them: it is ended
+   as soon as the listener closes. That is sse-starlette's doing, from its
+   version 3.2 on; with an older one such a stream lasts the whole drain
+   period and counts as cancelled.
 4. A second signal at any point ends serving at once.
 
 ```python
@@ -927,7 +932,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 | `trusted_proxies` | `str \| Sequence[str] \| None` | The reverse proxies whose `X-Forwarded-Host`, `-For` and `-Proto` the router acts on: IP addresses, networks or `*`. Turns uvicorn's own proxy handling off; `None` leaves it as it is (see [Behind a reverse proxy](#behind-a-reverse-proxy)) |
 | `strict_hosts` | `bool` | Answer `421` to a request for a hostname that is none of the base URLs', or without one, instead of serving it from the canonical identity (see [Refusing other hostnames](#refusing-other-hostnames)) |
 | `wrap_app` | `Callable[[ASGIApp], ASGIApp] \| None` | Called once with the host router; the app it returns is served in the router's place and receives every HTTP and WebSocket request first, including those the router or FastMCP's Host/Origin guard reject. It never receives lifespan events, which go to the router directly (see [In front of host routing](#in-front-of-host-routing)) |
-| `on_shutdown_requested` | `Callable[[int], Awaitable[None] \| None] \| None` | Called with the signal number when the first termination signal arrives, and awaited if it returns an awaitable, before anything closes. An exception in it is logged and does not stop the shutdown (see [Shutting down](#shutting-down)) |
+| `on_shutdown_requested` | `Callable[[int], Awaitable[None] \| None] \| None` | Called with the signal number when the first termination signal arrives, and awaited if it returns an awaitable, before anything closes. It must return promptly: nothing bounds the wait but a second signal. An exception in it is logged and does not stop the shutdown (see [Shutting down](#shutting-down)) |
 | `shutdown_delay` | `float` | Seconds the server keeps serving new requests after the first signal, before it closes its listener. Default `0` |
 | `drain_timeout` | `float \| None` | Seconds requests in flight get to finish once the listener is closed; `None` keeps 2 seconds. A `ValueError` next to `timeout_graceful_shutdown` in `uvicorn_config` |
 

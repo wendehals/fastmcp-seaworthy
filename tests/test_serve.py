@@ -996,6 +996,78 @@ class TestGracefulShutdown:
 
         assert outcome == serve.ServeOutcome(signal=first, forced=True)
 
+    async def test_an_open_event_stream_does_not_hold_up_the_shutdown(self):
+        """With sessions, a client keeps a GET stream open for as long as it
+        is connected. It is ended once the listener closes, by sse-starlette,
+        which finds the server through its signal handler; otherwise every
+        shutdown would last the whole drain period and report a cancellation."""
+        session = {"mcp-protocol-version": "2025-06-18"}
+        async with (
+            serving(FastMCP(name="s"), [PRIMARY], drain_timeout=3600) as (url, _, task),
+            httpx2.AsyncClient(base_url=url, timeout=30) as client,
+        ):
+            initialized = await client.post(
+                "/mcp", headers=MCP_HEADERS, content=_initialize_body()
+            )
+            session["mcp-session-id"] = initialized.headers["mcp-session-id"]
+            await client.post(
+                "/mcp",
+                headers={**MCP_HEADERS, **session},
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            )
+            async with client.stream(
+                "GET", "/mcp", headers={**session, "Accept": "text/event-stream"}
+            ) as stream:
+                assert stream.status_code == 200
+
+                signal.raise_signal(signal.SIGTERM)
+                outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(signal=signal.SIGTERM)
+
+    async def test_a_forced_end_drops_a_connection_accepted_after_the_signal(self):
+        """During the delay the listener is open until uvicorn notices the
+        forced exit; a request arriving in between must not be waited for."""
+        held = Held()
+        called = asyncio.Event()
+        late: list[asyncio.Task] = []
+        async with held.serving(
+            shutdown_delay=3600,
+            drain_timeout=3600,
+            on_shutdown_requested=lambda _: called.set(),
+        ) as (url, server, task):
+            shutdown = server.shutdown
+
+            async def a_request_arrives_first(sockets=None):
+                late.append(await held.held_call(url))
+                await shutdown(sockets)
+
+            server.shutdown = a_request_arrives_first
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.wait_for(called.wait(), timeout=30)
+            signal.raise_signal(signal.SIGTERM)
+            outcome = await asyncio.wait_for(task, timeout=30)
+            await asyncio.wait(late)
+
+        assert outcome.forced
+        assert late[0].exception() is not None
+
+    async def test_a_second_signal_ends_the_wait_for_a_callback_that_hangs(self):
+        held = Held()
+        called = asyncio.Event()
+
+        async def never_returns(_: int) -> None:
+            called.set()
+            await asyncio.Event().wait()
+
+        async with held.serving(on_shutdown_requested=never_returns) as (_, _, task):
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.wait_for(called.wait(), timeout=30)
+            signal.raise_signal(signal.SIGTERM)
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(signal=signal.SIGTERM, forced=True)
+
     async def test_an_awaitable_callback_is_awaited_before_anything_closes(self):
         held = Held()
         entered, proceed = asyncio.Event(), asyncio.Event()
