@@ -205,6 +205,29 @@ Health probes that address the pod IP get `421` as well, so answer them in
 front of the router, as the next section shows. Strict hosts plus health
 routes in the wrapper is the recommended setup on Kubernetes.
 
+#### Starting up
+
+`on_started(addresses)` is called once the server is serving: after the app's
+lifespan, and with it every hostname's session manager, has started, and after
+the listener is bound. It is never called when either fails, so it is the
+place to log or record that the server started:
+
+```python
+def started(addresses: Sequence[tuple[str, int]]) -> None:
+    logger.info("Started, listening on %s", addresses)
+
+
+asyncio.run(serve_http(mcp, base_urls, auth_for, port=0, on_started=started))
+```
+
+Each address is the `(host, port)` a listener is bound to, so `port=0` reports
+the port the system chose; an IPv6 host comes without brackets. A listener on
+a Unix socket (`uds` or `fd` in `uvicorn_config`) is left out. A callback that
+returns an awaitable is awaited before uvicorn's main loop starts, while
+requests are already being served. It must return promptly: nothing bounds the
+wait but a second signal, which cancels it. An exception in it is logged and
+the server goes on serving.
+
 #### Shutting down
 
 On Kubernetes a pod that receives `SIGTERM` leaves the Service endpoints only
@@ -916,7 +939,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 
 ### `serve_http`
 
-`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False, wrap_app=None, on_shutdown_requested=None, shutdown_delay=0.0, drain_timeout=None)`
+`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False, wrap_app=None, on_shutdown_requested=None, on_started=None, shutdown_delay=0.0, drain_timeout=None)`
 — serves `server` under every base URL until uvicorn stops, and returns a
 `ServeOutcome`. Mirrors
 `FastMCP.run_http_async`: unset keywords fall back to FastMCP's settings, so
@@ -933,6 +956,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 | `strict_hosts` | `bool` | Answer `421` to a request for a hostname that is none of the base URLs', or without one, instead of serving it from the canonical identity (see [Refusing other hostnames](#refusing-other-hostnames)) |
 | `wrap_app` | `Callable[[ASGIApp], ASGIApp] \| None` | Called once with the host router; the app it returns is served in the router's place and receives every HTTP and WebSocket request first, including those the router or FastMCP's Host/Origin guard reject. It never receives lifespan events, which go to the router directly (see [In front of host routing](#in-front-of-host-routing)) |
 | `on_shutdown_requested` | `Callable[[int], Awaitable[None] \| None] \| None` | Called with the signal number when the first termination signal arrives, and awaited if it returns an awaitable, before anything closes. It must return promptly: nothing bounds the wait but a second signal. An exception in it is logged and does not stop the shutdown (see [Shutting down](#shutting-down)) |
+| `on_started` | `Callable[[Sequence[tuple[str, int]]], Awaitable[None] \| None] \| None` | Called once the server is serving — after the app's lifespan has started and the listener is bound, never when either fails — with the `(host, port)` of every listener as bound (`port=0` resolved). Awaited if it returns an awaitable; a second signal cancels it. An exception in it is logged and serving goes on (see [Starting up](#starting-up)) |
 | `shutdown_delay` | `float` | Seconds the server keeps serving new requests after the first signal, before it closes its listener. Default `0` |
 | `drain_timeout` | `float \| None` | Seconds requests in flight get to finish once the listener is closed; `None` keeps 2 seconds. A `ValueError` next to `timeout_graceful_shutdown` in `uvicorn_config` |
 
