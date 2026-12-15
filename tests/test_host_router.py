@@ -477,6 +477,9 @@ async def test_an_empty_forwarded_host_leaves_the_host_header_in_charge(forwarde
         (["fd00::/8"], "2001:db8::1", False),
         (["fd00::/8", "10.0.0.7"], "10.0.0.7", True),
         ("10.0.0.7, fd00::/8", "fd00::1", True),
+        (["10.0.0.0/8"], "::ffff:10.20.30.40", True),
+        (["10.0.0.0/8"], "::ffff:11.0.0.1", False),
+        (["::ffff:10.0.0.0/104"], "::ffff:10.20.30.40", False),
         ("*", "203.0.113.5", True),
         (["*"], None, True),
         (["10.0.0.7"], None, False),
@@ -494,6 +497,21 @@ async def test_which_peers_are_trusted(trusted, peer, is_trusted):
 
     assert bool(alias.calls) is is_trusted
     assert bool(primary.calls) is not is_trusted
+
+
+async def test_an_ipv4_mapped_proxy_has_its_forwarded_address_applied():
+    """A dual-stack listener reports an IPv4 proxy as ``::ffff:a.b.c.d``;
+    uvicorn's middleware, which applies the address, compares spellings."""
+    router, _, alias = two_hosts(trusted_proxies=["10.0.0.0/8"])
+    scope = proxied_scope("::ffff:10.0.0.7", host="mcp.example.com", proto="https")
+    scope["headers"].append((b"x-forwarded-for", b"203.0.113.5"))
+
+    await router(scope, noop_receive, noop_send)
+
+    (seen,) = alias.calls
+    assert seen["client"][0] == "203.0.113.5"
+    assert seen["scheme"] == "https"
+    assert scope["client"][0] == "::ffff:10.0.0.7"
 
 
 async def test_a_scope_without_a_client_is_untrusted():

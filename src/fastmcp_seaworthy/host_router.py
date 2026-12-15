@@ -154,9 +154,13 @@ def _forwarded_host(scope: Scope) -> str | None:
     """The host the proxy next to the server forwarded, as it sent it.
 
     Of several ``X-Forwarded-Host`` entries -- one header with a
-    comma-separated value, or several headers -- the last one counts: each
-    proxy appends, so the last is the one the trusted proxy wrote, and the
-    ones before it are whatever the client sent that proxy.
+    comma-separated value, or several headers -- the last one counts: a
+    proxy that appends leaves the entry it wrote last, and the ones before it
+    are whatever the client sent that proxy.
+
+    That holds only for a proxy that sets, overwrites or appends to the
+    header. One that passes it through untouched leaves the client's own
+    entry as the last one, which is why every trusted proxy must write it.
     """
     last = None
     for name, value in scope.get("headers", ()):
@@ -174,6 +178,9 @@ class _TrustedProxies:
     peer. Anything else is refused: uvicorn's ``forwarded_allow_ips`` also
     accepts arbitrary literals, for the peer name of a Unix socket, which
     would here make a typo in an address a proxy that silently never matches.
+
+    A peer a dual-stack listener reports as an IPv4-mapped IPv6 address
+    (``::ffff:10.0.0.5``) counts as the IPv4 address it stands for.
     """
 
     def __init__(self, trusted: str | Sequence[str]) -> None:
@@ -199,10 +206,24 @@ class _TrustedProxies:
         if not isinstance(peer, str):
             return False
         try:
-            address = ipaddress.ip_address(peer)
+            address = ipaddress.ip_address(self.unmapped(peer))
         except ValueError:
             return False
         return any(address in network for network in self._networks)
+
+    @staticmethod
+    def unmapped(peer: str) -> str:
+        """``peer`` as an IPv4 address if it is an IPv4-mapped IPv6 one.
+
+        A listener on ``::`` that also takes IPv4 connections reports their
+        peers as ``::ffff:a.b.c.d``, which is in no IPv4 network.
+        """
+        try:
+            address = ipaddress.ip_address(peer)
+        except ValueError:
+            return peer
+        mapped = getattr(address, "ipv4_mapped", None)
+        return peer if mapped is None else str(mapped)
 
     @property
     def for_uvicorn(self) -> str | list[str]:
@@ -259,7 +280,11 @@ class HostRouter:
             ``client`` and ``scheme``, exactly as uvicorn's
             ``ProxyHeadersMiddleware`` applies them. A request from any other
             peer keeps its headers, but nothing acts on them: its own
-            ``Host`` decides. Turn uvicorn's own proxy handling off
+            ``Host`` decides. Every trusted proxy must set, overwrite or
+            append to ``X-Forwarded-Host`` itself: behind one that passes the
+            header through, the last entry is the client's own, and the
+            client picks the identity -- past ``strict_hosts`` too. Turn
+            uvicorn's own proxy handling off
             (``proxy_headers=False``) when using this, as
             :func:`~fastmcp_seaworthy.serve.serve_http` does: it runs before
             the router and replaces the peer's address with the forwarded
@@ -349,6 +374,11 @@ class HostRouter:
             # in place, and a layer around the router keeps seeing the scope
             # it passed in.
             scope = dict(scope)
+            # uvicorn's middleware compares the peer as it is spelled, so it
+            # gets an IPv4-mapped one in the spelling the entries use.
+            client = scope.get("client")
+            if client:
+                scope["client"] = (_TrustedProxies.unmapped(client[0]), *client[1:])
             forwarded = _forwarded_host(scope)
             if forwarded is not None:
                 host = _normalize_host(forwarded)

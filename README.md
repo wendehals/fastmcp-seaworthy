@@ -176,7 +176,12 @@ the app as its `Host`, so FastMCP's Host/Origin guard judges the hostname the
 client used, and applies `X-Forwarded-For` and `X-Forwarded-Proto` as uvicorn
 would. For any other peer nothing acts on these headers: its own `Host`
 decides, so a client that reaches the server directly cannot pick an identity
-with a header. uvicorn's own proxy handling is turned off, and passing
+with a header. Every trusted proxy must set, overwrite or append to
+`X-Forwarded-Host` itself. Behind one that passes the header through, the last
+entry is whatever the client sent, and the client picks the identity, past
+`strict_hosts` too; trust only proxies that write it. A proxy reached over
+IPv4 on a dual-stack listener (`host="::"`), whose address then reads
+`::ffff:10.0.0.5`, matches the IPv4 entry. uvicorn's own proxy handling is turned off, and passing
 `proxy_headers` or `forwarded_allow_ips` in `uvicorn_config` as well is a
 `ValueError`.
 
