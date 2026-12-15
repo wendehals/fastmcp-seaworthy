@@ -26,7 +26,7 @@ import uvicorn
 from fastmcp.server.http import create_streamable_http_app
 from fastmcp.utilities.logging import temporary_log_level
 
-from .host_router import HostRouter, check_distinct_hosts
+from .host_router import HostRouter, _TrustedProxies, check_distinct_hosts
 from .settings import SettingsError, Violations
 
 if TYPE_CHECKING:
@@ -315,6 +315,7 @@ def build_host_router(
     allowed_origins: Sequence[str] | None = None,
     session_idle_timeout: float | Literal["auto"] | None = None,
     max_request_body_size: int | None = None,
+    trusted_proxies: str | Sequence[str] | None = None,
 ) -> HostRouter:
     """Build one streamable-HTTP app per base URL over ``server``, routed on ``Host``.
 
@@ -363,15 +364,23 @@ def build_host_router(
             <fastmcp_seaworthy.hardening.OAuthHardening.max_request_body_bytes>`
             (``OAUTH_MAX_REQUEST_BODY_BYTES``), which limits the OAuth routes
             and nothing else.
+        trusted_proxies: The reverse proxies whose ``X-Forwarded-Host``,
+            ``X-Forwarded-For`` and ``X-Forwarded-Proto`` the router acts on;
+            see :class:`~fastmcp_seaworthy.host_router.HostRouter`. A caller
+            that runs the router under its own uvicorn turns uvicorn's proxy
+            handling off (``proxy_headers=False``).
 
     Raises:
         ValueError: If ``base_urls`` is empty, an entry has no hostname, two
-            entries share one, or ``max_request_body_size`` is not a whole
-            number of 1 or more.
+            entries share one, ``max_request_body_size`` is not a whole
+            number of 1 or more, or a ``trusted_proxies`` entry is not an
+            address, a network or ``*``.
     """
     if not base_urls:
         raise ValueError("build_host_router requires at least one base URL")
     _check_max_request_body_size(max_request_body_size)
+    if trusted_proxies is not None:
+        _TrustedProxies(trusted_proxies)  # refused before any provider is built
     check_distinct_hosts(base_urls)
     mcp_path = path if path is not None else fastmcp.settings.streamable_http_path
     apps = {
@@ -417,7 +426,9 @@ def build_host_router(
         )
         for base_url in base_urls
     }
-    return HostRouter(apps, canonical_base_url=base_urls[0])
+    return HostRouter(
+        apps, canonical_base_url=base_urls[0], trusted_proxies=trusted_proxies
+    )
 
 
 async def serve_http(
@@ -442,6 +453,7 @@ async def serve_http(
     allowed_origins: Sequence[str] | None = None,
     session_idle_timeout: float | Literal["auto"] | None = None,
     max_request_body_size: int | None = None,
+    trusted_proxies: str | Sequence[str] | None = None,
     wrap_app: AppWrapper | None = None,
 ) -> None:
     """Serve ``server`` under every base URL until uvicorn stops.
@@ -473,7 +485,9 @@ async def serve_http(
         path: See :func:`build_host_router`.
         uvicorn_config: Extra uvicorn ``Config`` kwargs, merged over the
             defaults. Note that ``lifespan="off"`` would stop every child app's
-            session manager from ever starting.
+            session manager from ever starting. ``proxy_headers`` and
+            ``forwarded_allow_ips`` cannot be combined with
+            ``trusted_proxies``.
         json_response: See :func:`build_host_router`.
         stateless_http: See :func:`build_host_router`.
         stateless: Alias for ``stateless_http``, matching FastMCP's CLI.
@@ -483,6 +497,20 @@ async def serve_http(
         allowed_origins: See :func:`build_host_router`.
         session_idle_timeout: See :func:`build_host_router`.
         max_request_body_size: See :func:`build_host_router`.
+        trusted_proxies: The reverse proxies in front of the server: IP
+            addresses, networks (``10.0.0.0/8``, ``fd00::/8``) or ``*``, as a
+            sequence or one comma-separated string. Behind an ingress the
+            hostname a client used arrives in ``X-Forwarded-Host``, which
+            uvicorn's own proxy handling (``FORWARDED_ALLOW_IPS``) ignores,
+            so every request would land on the canonical identity. With this
+            keyword the router judges the peer the connection comes from: for
+            one on the list it routes on the last ``X-Forwarded-Host`` entry,
+            hands that host to FastMCP's Host/Origin guard, and applies
+            ``X-Forwarded-For`` and ``X-Forwarded-Proto`` as uvicorn would;
+            for any other peer it acts on none of them. uvicorn's own proxy
+            handling is turned off, since it runs before the router and
+            replaces the peer's address. ``None`` leaves everything as
+            uvicorn's defaults have it.
         wrap_app: Puts a layer of the caller's in front of host routing:
             called once with the router, it returns the ASGI app that is
             served in its place. That app receives every ``http`` and
@@ -496,12 +524,26 @@ async def serve_http(
             the children start whatever the wrapper does with them.
 
     Raises:
-        ValueError: For an argument :func:`build_host_router` refuses, before
-            the store is opened and before uvicorn starts.
+        ValueError: For an argument :func:`build_host_router` refuses, or for
+            ``trusted_proxies`` together with ``proxy_headers`` or
+            ``forwarded_allow_ips`` in ``uvicorn_config`` -- two places
+            deciding whom to trust is a mistake -- before the store is opened
+            and before uvicorn starts.
     """
     from fastmcp.utilities.cli import log_server_banner
 
     _check_max_request_body_size(max_request_body_size)
+    if trusted_proxies is not None:
+        _TrustedProxies(trusted_proxies)
+        conflicting = sorted(
+            {"proxy_headers", "forwarded_allow_ips"} & set(uvicorn_config or {})
+        )
+        if conflicting:
+            raise ValueError(
+                f"trusted_proxies cannot be combined with {', '.join(conflicting)} "
+                "in uvicorn_config: the host router decides which proxy to "
+                "trust, and uvicorn's own proxy handling is turned off"
+            )
 
     if stateless is not None and stateless_http is None:
         stateless_http = stateless
@@ -535,6 +577,7 @@ async def serve_http(
             allowed_origins=allowed_origins,
             session_idle_timeout=session_idle_timeout,
             max_request_body_size=max_request_body_size,
+            trusted_proxies=trusted_proxies,
         )
         app = _wrapped(router, wrap_app)
 
@@ -547,6 +590,11 @@ async def serve_http(
             "ws": "websockets-sansio",
         }
         config_kwargs.update(uvicorn_config or {})
+        if trusted_proxies is not None:
+            # uvicorn's middleware is the outermost layer: it would replace
+            # the peer's address with the forwarded one before the router
+            # can judge the peer.
+            config_kwargs["proxy_headers"] = False
         if "log_config" not in config_kwargs and "log_level" not in config_kwargs:
             config_kwargs["log_level"] = resolved_log_level
 

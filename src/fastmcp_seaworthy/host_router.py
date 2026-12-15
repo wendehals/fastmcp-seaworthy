@@ -34,15 +34,17 @@ reach an identity the operator already published.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from contextlib import AsyncExitStack
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import urlsplit
 
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
 
 logger = logging.getLogger(__name__)
@@ -122,6 +124,18 @@ def check_distinct_hosts(base_urls: Iterable[str]) -> None:
         seen[host] = base_url
 
 
+def _normalize_host(raw: str) -> str | None:
+    """The lower-cased, port-less hostname of a ``Host`` header value."""
+    host = raw.strip().lower()
+    if not host:
+        return None
+    # IPv6 literals are bracketed ("[::1]:8000"); everything else
+    # splits on the first colon.
+    if host.startswith("["):
+        return host.partition("]")[0].lstrip("[")
+    return host.partition(":")[0]
+
+
 def _request_host(scope: Scope) -> str | None:
     """Extract the port-less hostname a request was addressed to.
 
@@ -132,15 +146,68 @@ def _request_host(scope: Scope) -> str | None:
     """
     for name, value in scope.get("headers", ()):
         if name == b"host":
-            host = value.decode("latin-1").strip().lower()
-            if not host:
-                return None
-            # IPv6 literals are bracketed ("[::1]:8000"); everything else
-            # splits on the first colon.
-            if host.startswith("["):
-                return host.partition("]")[0].lstrip("[")
-            return host.partition(":")[0]
+            return _normalize_host(value.decode("latin-1"))
     return None
+
+
+def _forwarded_host(scope: Scope) -> str | None:
+    """The host the proxy next to the server forwarded, as it sent it.
+
+    Of several ``X-Forwarded-Host`` entries -- one header with a
+    comma-separated value, or several headers -- the last one counts: each
+    proxy appends, so the last is the one the trusted proxy wrote, and the
+    ones before it are whatever the client sent that proxy.
+    """
+    last = None
+    for name, value in scope.get("headers", ()):
+        if name == b"x-forwarded-host":
+            last = value
+    if last is None:
+        return None
+    return last.decode("latin-1").rpartition(",")[2].strip() or None
+
+
+class _TrustedProxies:
+    """The peers whose ``X-Forwarded-*`` headers the router acts on.
+
+    Entries are IP addresses, networks in CIDR notation, or ``*`` for every
+    peer. Anything else is refused: uvicorn's ``forwarded_allow_ips`` also
+    accepts arbitrary literals, for the peer name of a Unix socket, which
+    would here make a typo in an address a proxy that silently never matches.
+    """
+
+    def __init__(self, trusted: str | Sequence[str]) -> None:
+        raw = trusted.split(",") if isinstance(trusted, str) else list(trusted)
+        entries = [entry.strip() for entry in raw]
+        self.entries: tuple[str, ...] = tuple(entry for entry in entries if entry)
+        self.always = "*" in self.entries
+        self._networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for entry in self.entries:
+            if entry == "*":
+                continue
+            try:
+                self._networks.append(ipaddress.ip_network(entry))
+            except ValueError:
+                raise ValueError(
+                    f"trusted_proxies entry {entry!r} is not an IP address, a "
+                    "network such as 10.0.0.0/8, or '*'"
+                ) from None
+
+    def __contains__(self, peer: object) -> bool:
+        if self.always:
+            return True
+        if not isinstance(peer, str):
+            return False
+        try:
+            address = ipaddress.ip_address(peer)
+        except ValueError:
+            return False
+        return any(address in network for network in self._networks)
+
+    @property
+    def for_uvicorn(self) -> str | list[str]:
+        """The same set, as uvicorn's ``ProxyHeadersMiddleware`` takes it."""
+        return "*" if self.always else list(self.entries)
 
 
 class HostRouter:
@@ -152,15 +219,38 @@ class HostRouter:
         canonical_base_url: The base URL whose app answers requests carrying an
             unknown or absent ``Host`` -- Kubernetes probes hitting the pod IP,
             health checkers, and anything else addressing the server directly.
+        trusted_proxies: The reverse proxies in front of the server: IP
+            addresses, networks (``10.0.0.0/8``, ``fd00::/8``) or ``*``, as a
+            sequence or one comma-separated string. ``None``, the default,
+            means the router acts on no proxy header. When set, a request
+            whose peer -- the address the connection comes from, not one a
+            header names -- is on the list is routed on the last
+            ``X-Forwarded-Host`` entry, if there is one, and handed to the
+            child with that host as its ``Host`` header, so FastMCP's
+            Host/Origin guard judges the hostname the client used; its
+            ``X-Forwarded-For`` and ``X-Forwarded-Proto`` become the scope's
+            ``client`` and ``scheme``, exactly as uvicorn's
+            ``ProxyHeadersMiddleware`` applies them. A request from any other
+            peer keeps its headers, but nothing acts on them: its own
+            ``Host`` decides. Turn uvicorn's own proxy handling off
+            (``proxy_headers=False``) when using this, as
+            :func:`~fastmcp_seaworthy.serve.serve_http` does: it runs before
+            the router and replaces the peer's address with the forwarded
+            one, after which nobody can tell who sent the headers.
 
     Raises:
         ValueError: If ``apps`` is empty, if two base URLs share a hostname
-            (the ``Host`` header could not tell them apart), or if
-            ``canonical_base_url`` is not among ``apps``.
+            (the ``Host`` header could not tell them apart), if
+            ``canonical_base_url`` is not among ``apps``, or if a
+            ``trusted_proxies`` entry is not an address, a network or ``*``.
     """
 
     def __init__(
-        self, apps: Mapping[str, LifespanApp], canonical_base_url: str
+        self,
+        apps: Mapping[str, LifespanApp],
+        canonical_base_url: str,
+        *,
+        trusted_proxies: str | Sequence[str] | None = None,
     ) -> None:
         if not apps:
             raise ValueError("HostRouter requires at least one app")
@@ -184,6 +274,22 @@ class HostRouter:
         self._canonical = apps[canonical_base_url]
         self._canonical_host = host_of(canonical_base_url)
 
+        self._trusted = (
+            None if trusted_proxies is None else _TrustedProxies(trusted_proxies)
+        )
+        # Each child behind uvicorn's own middleware, for requests a trusted
+        # proxy sent. The plain children stay the ones whose lifespan runs:
+        # the middleware has no ``lifespan`` to enter.
+        self._behind_proxy: dict[int, ASGIApp] = {}
+        if self._trusted is not None:
+            for child in self._children:
+                self._behind_proxy[id(child)] = cast(
+                    "ASGIApp",
+                    ProxyHeadersMiddleware(
+                        cast("Any", child), trusted_hosts=self._trusted.for_uvicorn
+                    ),
+                )
+
     def app_for_host(self, host: str | None) -> LifespanApp:
         """Resolve a hostname to its app, falling back to the canonical one."""
         if host is None:
@@ -196,6 +302,19 @@ class HostRouter:
             return
 
         host = _request_host(scope)
+        from_proxy = self._trusted is not None and self._peer(scope) in self._trusted
+        if from_proxy:
+            # A copy: the middleware below rewrites ``client`` and ``scheme``
+            # in place, and a layer around the router keeps seeing the scope
+            # it passed in.
+            scope = dict(scope)
+            forwarded = _forwarded_host(scope)
+            if forwarded is not None:
+                host = _normalize_host(forwarded)
+                scope["headers"] = [
+                    (b"host", forwarded.encode("latin-1")),
+                    *(header for header in scope["headers"] if header[0] != b"host"),
+                ]
         if host is not None and host not in self._by_host:
             # Not an error: probes, load-balancer health checks and scanners all
             # arrive this way. Serving them from the canonical identity keeps
@@ -205,7 +324,17 @@ class HostRouter:
                 host,
                 self._canonical_host,
             )
-        await self.app_for_host(host)(scope, receive, send)
+        child = self.app_for_host(host)
+        if from_proxy:
+            await self._behind_proxy[id(child)](scope, receive, send)
+        else:
+            await child(scope, receive, send)
+
+    @staticmethod
+    def _peer(scope: Scope) -> str | None:
+        """The address the connection comes from; ``None`` when unknown."""
+        client = scope.get("client")
+        return client[0] if client else None
 
     async def _lifespan(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Run every child's lifespan under one parent lifespan.

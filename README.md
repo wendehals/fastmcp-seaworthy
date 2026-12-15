@@ -149,6 +149,31 @@ The first base URL is **canonical**: it answers requests with no or an unknown
 `{base_url}/auth/callback` as an allowed redirect URI with your IdP for every
 entry. With a single base URL, the same code serves one identity.
 
+#### Behind a reverse proxy
+
+Behind an ingress or a TLS terminator, the hostname a client used arrives in
+`X-Forwarded-Host`, and its address and scheme in `X-Forwarded-For` and
+`X-Forwarded-Proto`; `Host` is often the proxy's own target, such as the pod
+IP. uvicorn's proxy handling (`FORWARDED_ALLOW_IPS`) covers the address and the
+scheme but not the host, so every request would land on the canonical
+identity. Name the proxies in `trusted_proxies` instead:
+
+```python
+serve_http(mcp, base_urls, auth_for, trusted_proxies=["10.0.0.0/8"])
+```
+
+Entries are IP addresses, networks or `*`, as a sequence or one comma-separated
+string. The router then judges the peer each connection comes from. For a
+request from a trusted proxy it routes on the last `X-Forwarded-Host` entry
+(the one that proxy wrote; matched without case and port), hands that host to
+the app as its `Host`, so FastMCP's Host/Origin guard judges the hostname the
+client used, and applies `X-Forwarded-For` and `X-Forwarded-Proto` as uvicorn
+would. For any other peer nothing acts on these headers: its own `Host`
+decides, so a client that reaches the server directly cannot pick an identity
+with a header. uvicorn's own proxy handling is turned off, and passing
+`proxy_headers` or `forwarded_allow_ips` in `uvicorn_config` as well is a
+`ValueError`.
+
 #### In front of host routing
 
 `middleware` runs inside each hostname's app, after host routing and after
@@ -365,8 +390,9 @@ filling the store every replica shares:
   with that trade-off in mind. The counters live in the store, hashed, so every replica shares
   them; they are not locked, so concurrent registrations can overshoot a
   quota by the number in flight. The source address is the one uvicorn
-  reports: behind a reverse proxy, let it trust `X-Forwarded-For` with
-  `FORWARDED_ALLOW_IPS`, or every client counts as the proxy.
+  reports: behind a reverse proxy, name the proxy in `trusted_proxies` (see
+  [Behind a reverse proxy](#behind-a-reverse-proxy)), or every client counts
+  as the proxy.
 - **Expiry of unused registrations.** A registration whose client never gets
   a token disappears after `DCR_UNUSED_REGISTRATION_TTL_SECONDS` (default
   2592000, 30 days). The first token, from a sign-in or an identity
@@ -488,7 +514,9 @@ overshoot a limit by the number in flight. A source address is an IPv4
 address or an IPv6 /64.
 
 Behind a reverse proxy or load balancer, let the server trust the proxy's
-`X-Forwarded-For` (uvicorn's `FORWARDED_ALLOW_IPS`). Otherwise every request
+`X-Forwarded-For`: name the proxy in `trusted_proxies` (see
+[Behind a reverse proxy](#behind-a-reverse-proxy)) or, without it, in
+uvicorn's `FORWARDED_ALLOW_IPS`. Otherwise every request
 comes from the proxy's address, and all users share one budget: with the
 defaults, the eleventh sign-in through the same client within 15 minutes gets
 `429`, for everyone. A refusal of a private or loopback address says so in the
@@ -683,8 +711,8 @@ a downstream package can extend with settings of its own (see
 | `OAUTH_AUTHORIZATION_CODE_EXPIRY_SECONDS` | `60` | no | `1` to `60` | Lifetime of the authorization codes the server issues, in seconds. |
 | `OAUTH_REFRESH_GRACE_SECONDS` | `5` | no | `0` to `60`; `0` ends the grant on any reuse | How long after a refresh the previous refresh token may be presented once more and gets the same new pair, in seconds. Later, its reuse ends the grant. |
 | `OAUTH_MAX_REQUEST_BODY_BYTES` | `65536` | no | `0` or more; `0` means no limit | Largest request body the OAuth routes accept. |
-| `OAUTH_MAX_PENDING_AUTHORIZATIONS` | `10` | no | `0` or more; `0` means no limit | Authorizations one client may start from one source address (an IPv4 address or an IPv6 /64) within 15 minutes. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
-| `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | `60` | no | `0` or more; `0` means no limit | Requests one source address (an IPv4 address or an IPv6 /64) may send to `/token` per rate-limit window. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
+| `OAUTH_MAX_PENDING_AUTHORIZATIONS` | `10` | no | `0` or more; `0` means no limit | Authorizations one client may start from one source address (an IPv4 address or an IPv6 /64) within 15 minutes. Behind a reverse proxy, name it in `serve_http(trusted_proxies=...)` or uvicorn's `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
+| `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | `60` | no | `0` or more; `0` means no limit | Requests one source address (an IPv4 address or an IPv6 /64) may send to `/token` per rate-limit window. Behind a reverse proxy, name it in `serve_http(trusted_proxies=...)` or uvicorn's `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
 | `OAUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | no | `1` or more | Length of the fixed window `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` counts in, in seconds. |
 | `UPSTREAM_PROVIDER` | unset | no | `cognito`, `keycloak`, `entra` | Preset for the identity provider users sign in at, for `UpstreamSettings.build`. Unset, the server builds its auth provider itself, and the other `UPSTREAM_*` variables must be unset too. |
 | `UPSTREAM_ISSUER_URL` | unset | no | an `https://` issuer URL | The identity provider's issuer; its discovery document is read from `<issuer>/.well-known/openid-configuration` at startup. Cognito: `https://cognito-idp.<region>.amazonaws.com/<user-pool-id>`. Keycloak: `https://<host>/realms/<realm>` (`http://` only for localhost). Entra ID: `https://login.microsoftonline.com/<tenant>/v2.0`, one tenant, by ID or domain. Required with `UPSTREAM_PROVIDER`. |
@@ -804,7 +832,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 
 ### `serve_http`
 
-`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, wrap_app=None)`
+`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, wrap_app=None)`
 — serves `server` under every base URL until uvicorn stops. Mirrors
 `FastMCP.run_http_async`: unset keywords fall back to FastMCP's settings, so
 `FASTMCP_*` environment variables keep working.
@@ -816,6 +844,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 | `auth_for` | `Callable[[str], AuthProvider \| None]` | Builds the provider for one base URL |
 | `client_storage` | `ClientStorage \| None` | Opened before any provider is built, closed once uvicorn stops |
 | `max_request_body_size` | `int \| None` | Largest request body the MCP endpoint of every hostname accepts, in bytes; a larger one gets `413`. `None` keeps FastMCP's default (4 MiB). Independent of `OAUTH_MAX_REQUEST_BODY_BYTES`, which limits the OAuth routes |
+| `trusted_proxies` | `str \| Sequence[str] \| None` | The reverse proxies whose `X-Forwarded-Host`, `-For` and `-Proto` the router acts on: IP addresses, networks or `*`. Turns uvicorn's own proxy handling off; `None` leaves it as it is (see [Behind a reverse proxy](#behind-a-reverse-proxy)) |
 | `wrap_app` | `Callable[[ASGIApp], ASGIApp] \| None` | Called once with the host router; the app it returns is served in the router's place and receives every HTTP and WebSocket request first, including those the router or FastMCP's Host/Origin guard reject. It never receives lifespan events, which go to the router directly (see [In front of host routing](#in-front-of-host-routing)) |
 
 The other keywords are those of `FastMCP.run_http_async`. With
@@ -824,12 +853,15 @@ hostname, since one list applies to every identity's app.
 
 ### `build_host_router`
 
-`build_host_router(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None)`
+`build_host_router(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None)`
 — builds the `HostRouter` that `serve_http` serves, for callers that run the ASGI
 app themselves. Those callers hold `server._lifespan_manager()` open around it
 if the server lifespan must outlive the router, as `serve_http` does.
 `max_request_body_size` is the same limit as in `serve_http`; a value below 1
 or one that is not a whole number raises `ValueError`.
+With `trusted_proxies`, run the router with uvicorn's `proxy_headers=False`,
+as `serve_http` does: uvicorn's own handling would replace the peer's address
+before the router can judge it.
 
 ### `ServingSettings`
 
@@ -974,10 +1006,13 @@ values are reported in one error.
 
 ### `HostRouter`
 
-`HostRouter(apps, canonical_base_url)` — an ASGI app dispatching to per-hostname
-child apps keyed by base URL, and running every child's lifespan under its own.
-Rejects an empty mapping, two base URLs sharing a hostname, and a canonical base
-URL that is not among them.
+`HostRouter(apps, canonical_base_url, *, trusted_proxies=None)` — an ASGI app
+dispatching to per-hostname child apps keyed by base URL, and running every
+child's lifespan under its own. Rejects an empty mapping, two base URLs sharing
+a hostname, and a canonical base URL that is not among them. With
+`trusted_proxies`, a request from a listed peer is routed on its
+`X-Forwarded-Host` (see [Behind a reverse proxy](#behind-a-reverse-proxy)); an
+entry that is not an IP address, a network or `*` raises `ValueError`.
 
 ### Helpers
 

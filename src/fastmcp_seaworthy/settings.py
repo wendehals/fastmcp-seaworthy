@@ -426,8 +426,8 @@ SETTINGS: tuple[Setting, ...] = (
         description=(
             "Authorizations one client may start from one source address (an "
             "IPv4 address or an IPv6 /64) within 15 minutes. Behind a reverse "
-            "proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's "
-            "budget."
+            "proxy, name it in `serve_http(trusted_proxies=...)` or uvicorn's "
+            "`FORWARDED_ALLOW_IPS`, or all users share the proxy's budget."
         ),
     ),
     Setting(
@@ -438,7 +438,8 @@ SETTINGS: tuple[Setting, ...] = (
         valid="`0` or more; `0` means no limit",
         description=(
             "Requests one source address (an IPv4 address or an IPv6 /64) may "
-            "send to `/token` per rate-limit window. Behind a reverse proxy, set "
+            "send to `/token` per rate-limit window. Behind a reverse proxy, "
+            "name it in `serve_http(trusted_proxies=...)` or uvicorn's "
             "`FORWARDED_ALLOW_IPS`, or all users share the proxy's budget."
         ),
     ),

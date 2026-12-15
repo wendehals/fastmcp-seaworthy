@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 import pytest
+import uvicorn
 from fastmcp import FastMCP
+from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
 
 from fastmcp_seaworthy import serve
 from fastmcp_seaworthy.host_router import HostRouter
@@ -326,6 +329,49 @@ class TestServeHttp:
         uvicorn_mod.Server.assert_not_called()
 
 
+@asynccontextmanager
+async def serving(server: FastMCP, base_urls, auth_for=lambda _: None, **kwargs):
+    """Run ``serve_http`` for real, on a free loopback port, in a task.
+
+    Yields the base URL to reach it at and the running ``uvicorn.Server``.
+    Leaving the block asks uvicorn to stop, unless the test stopped it
+    already, and awaits ``serve_http``; its result is the task's.
+    """
+    created: list[uvicorn.Server] = []
+
+    class CapturedServer(uvicorn.Server):
+        def __init__(self, config):
+            super().__init__(config)
+            created.append(self)
+
+    config = {"log_level": "warning", **kwargs.pop("uvicorn_config", {})}
+    with patch.object(serve.uvicorn, "Server", CapturedServer):
+        task = asyncio.create_task(
+            serve.serve_http(
+                server,
+                base_urls,
+                auth_for,
+                host="127.0.0.1",
+                port=0,
+                show_banner=False,
+                uvicorn_config=config,
+                **kwargs,
+            )
+        )
+        try:
+            while not (created and created[0].started):
+                if task.done():
+                    task.result()
+                    raise AssertionError("serve_http returned before it served")
+                await asyncio.sleep(0.01)
+            port = created[0].servers[0].sockets[0].getsockname()[1]
+            yield f"http://127.0.0.1:{port}", created[0], task
+        finally:
+            if created:
+                created[0].should_exit = True
+            await asyncio.wait_for(task, timeout=30)
+
+
 async def _served_app(server: FastMCP, base_urls, **kwargs):
     """The app ``serve_http`` hands to uvicorn, without starting uvicorn."""
     with patch.object(serve, "uvicorn") as uvicorn_mod:
@@ -575,3 +621,108 @@ class TestServingSettings:
         serving = ServingSettings(base_urls=[PRIMARY])  # ty: ignore[invalid-argument-type]
         assert serving.base_urls == (PRIMARY,)
         assert hash(serving)
+
+
+PRM_PATH = "/.well-known/oauth-protected-resource/mcp"
+
+
+class TestTrustedProxies:
+    async def test_uvicorns_own_proxy_handling_is_turned_off(self):
+        with (
+            patch.object(serve, "create_streamable_http_app"),
+            patch.object(serve, "HostRouter") as router_cls,
+            patch.object(serve, "uvicorn") as uvicorn_mod,
+        ):
+            uvicorn_mod.Server.return_value.serve = AsyncMock()
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY],
+                lambda _: None,
+                show_banner=False,
+                trusted_proxies="10.0.0.0/8",
+            )
+
+        assert uvicorn_mod.Config.call_args.kwargs["proxy_headers"] is False
+        assert router_cls.call_args.kwargs["trusted_proxies"] == "10.0.0.0/8"
+
+    async def test_without_it_uvicorns_defaults_are_untouched(self):
+        with (
+            patch.object(serve, "create_streamable_http_app"),
+            patch.object(serve, "HostRouter") as router_cls,
+            patch.object(serve, "uvicorn") as uvicorn_mod,
+        ):
+            uvicorn_mod.Server.return_value.serve = AsyncMock()
+            await serve.serve_http(
+                _fake_server(), [PRIMARY], lambda _: None, show_banner=False
+            )
+
+        assert "proxy_headers" not in uvicorn_mod.Config.call_args.kwargs
+        assert router_cls.call_args.kwargs["trusted_proxies"] is None
+
+    @pytest.mark.parametrize(
+        "uvicorn_config",
+        [
+            {"forwarded_allow_ips": "*"},
+            {"proxy_headers": True},
+            {"proxy_headers": False},
+        ],
+    )
+    async def test_two_places_deciding_trust_are_refused(self, uvicorn_config):
+        events: list[str] = []
+        with (
+            patch.object(serve, "uvicorn") as uvicorn_mod,
+            pytest.raises(ValueError, match="trusted_proxies cannot be combined"),
+        ):
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY],
+                lambda _: None,
+                client_storage=_storage(events),
+                show_banner=False,
+                trusted_proxies=["10.0.0.7"],
+                uvicorn_config=uvicorn_config,
+            )
+
+        assert events == []
+        uvicorn_mod.Server.assert_not_called()
+
+    async def test_an_entry_that_is_no_address_is_refused_before_anything_starts(self):
+        auth_for = MagicMock(return_value=None)
+        with (
+            patch.object(serve, "uvicorn") as uvicorn_mod,
+            pytest.raises(ValueError, match="trusted_proxies entry"),
+        ):
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY],
+                auth_for,
+                show_banner=False,
+                trusted_proxies=["proxy.example.com"],
+            )
+
+        auth_for.assert_not_called()
+        uvicorn_mod.Server.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("trusted_proxies", "identity"),
+        [(["127.0.0.1"], ALIAS), (["192.0.2.1"], PRIMARY)],
+    )
+    async def test_through_a_real_server_only_a_trusted_peer_is_believed(
+        self, trusted_proxies, identity
+    ):
+        """Over a real socket the peer is the test client on 127.0.0.1."""
+        async with (
+            serving(
+                FastMCP(name="s"),
+                [PRIMARY, ALIAS],
+                lambda base_url: InMemoryOAuthProvider(base_url=base_url),
+                trusted_proxies=trusted_proxies,
+            ) as (url, _, _),
+            httpx2.AsyncClient(base_url=url) as client,
+        ):
+            response = await client.get(
+                PRM_PATH,
+                headers={"Host": "10.0.0.7", "X-Forwarded-Host": "mcp.example.com"},
+            )
+
+        assert response.json()["resource"] == f"{identity}/mcp"

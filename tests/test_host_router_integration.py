@@ -296,3 +296,68 @@ async def test_the_body_limit_applies_on_every_hostname():
             assert (await _post_mcp(router, host, large)).status_code == 413, host
             served = await _post_mcp(router, host, small)
             assert served.status_code == 200, (host, served.text)
+
+
+# ---------------------------------------------------------------------------
+# Trusted proxies
+# ---------------------------------------------------------------------------
+
+ASGI_PEER = "127.0.0.1"
+"""The peer ``httpx2.ASGITransport`` reports for every request."""
+
+
+def _behind_a_proxy(trusted_proxies):
+    """Two identities with FastMCP's guard admitting their hostnames only."""
+    return build_host_router(
+        FastMCP(name="test-server"),
+        [PRIMARY, ALIAS],
+        _auth,
+        host_origin_protection=True,
+        allowed_hosts=["mcp.example.io", "mcp.example.com"],
+        trusted_proxies=trusted_proxies,
+    )
+
+
+async def _get_forwarded(router, host: str, forwarded_host: str):
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=router), base_url="http://testserver"
+    ) as client:
+        return await client.get(
+            PRM_PATH, headers={"Host": host, "X-Forwarded-Host": forwarded_host}
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_proxys_forwarded_host_reaches_its_identity_and_the_guard():
+    """The ingress forwards to the pod IP: without the forwarded host the
+    guard would refuse the request, and the router would pick the canonical
+    identity for it."""
+    router = _behind_a_proxy([ASGI_PEER])
+
+    response = await _get_forwarded(router, "10.0.0.7:8080", "mcp.example.com")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["resource"] == f"{ALIAS}/mcp"
+
+
+@pytest.mark.asyncio
+async def test_an_untrusted_peer_cannot_pick_an_identity_with_a_header():
+    router = _behind_a_proxy(["192.0.2.1"])
+
+    # Its own Host decides: the canonical identity, whatever it claims.
+    chosen = await _get_forwarded(router, "mcp.example.io", "mcp.example.com")
+    assert chosen.json()["resource"] == f"{PRIMARY}/mcp"
+    # And the guard judges that Host, not the forwarded one.
+    refused = await _get_forwarded(router, "10.0.0.7:8080", "mcp.example.com")
+    assert refused.status_code == 421
+
+
+@pytest.mark.asyncio
+async def test_the_guard_judges_the_forwarded_host():
+    """A trusted proxy forwarding a hostname nobody configured gets the
+    guard's refusal, not the canonical identity."""
+    router = _behind_a_proxy([ASGI_PEER])
+
+    response = await _get_forwarded(router, "mcp.example.io", "other.example.net")
+
+    assert response.status_code == 421
