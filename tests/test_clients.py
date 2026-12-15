@@ -961,7 +961,9 @@ class TestShortenClientId:
             "https://under_score.example.com/metadata",
             "https://[::1/metadata",
             "line one\nline two\r\x00\x1b[31m",
-            "x" * 100_000,
+            # A short ID: Windows cannot hold a test ID this long in the
+            # environment variable pytest names the running test in.
+            pytest.param("x" * 100_000, id="very-long"),
         ],
     )
     def test_only_the_hash_without_a_usable_https_host(self, client_id: str):
