@@ -138,6 +138,36 @@ The first base URL is **canonical**: it answers requests with no or an unknown
 `{base_url}/auth/callback` as an allowed redirect URI with your IdP for every
 entry. With a single base URL, the same code serves one identity.
 
+#### In front of host routing
+
+`middleware` runs inside each hostname's app, after host routing and after
+FastMCP's Host/Origin guard. Two things belong in front of both: health routes,
+which must answer whatever `Host` a probe sends (a Kubernetes probe addresses
+the pod IP), and a correlation ID or access log that also covers the requests
+the router or the guard reject. `wrap_app` puts such a layer around the whole
+router:
+
+```python
+from starlette.responses import PlainTextResponse
+
+
+def with_health_routes(app):
+    async def outer(scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == "/livez":
+            await PlainTextResponse("ok")(scope, receive, send)
+            return
+        await app(scope, receive, send)
+
+    return outer
+
+
+asyncio.run(serve_http(mcp, base_urls, auth_for, wrap_app=with_health_routes))
+```
+
+The wrapper is called once and sees only `http` and `websocket` scopes.
+`serve_http` sends lifespan events to the router itself, so a wrapper cannot
+keep the per-hostname apps from starting.
+
 ### Surviving restarts
 
 An `OAuthProxy` keeps state — the clients registered through DCR, the upstream
@@ -741,7 +771,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 
 ### `serve_http`
 
-`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None)`
+`async serve_http(server, base_urls, auth_for, /, *, client_storage=None, show_banner=True, host=None, port=None, log_level=None, path=None, uvicorn_config=None, json_response=None, stateless_http=None, stateless=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, wrap_app=None)`
 — serves `server` under every base URL until uvicorn stops. Mirrors
 `FastMCP.run_http_async`: unset keywords fall back to FastMCP's settings, so
 `FASTMCP_*` environment variables keep working.
@@ -753,6 +783,7 @@ Entries without an expiry, such as DCR client registrations, are kept.
 | `auth_for` | `Callable[[str], AuthProvider \| None]` | Builds the provider for one base URL |
 | `client_storage` | `ClientStorage \| None` | Opened before any provider is built, closed once uvicorn stops |
 | `max_request_body_size` | `int \| None` | Largest request body the MCP endpoint of every hostname accepts, in bytes; a larger one gets `413`. `None` keeps FastMCP's default (4 MiB). Independent of `OAUTH_MAX_REQUEST_BODY_BYTES`, which limits the OAuth routes |
+| `wrap_app` | `Callable[[ASGIApp], ASGIApp] \| None` | Called once with the host router; the app it returns is served in the router's place and receives every HTTP and WebSocket request first, including those the router or FastMCP's Host/Origin guard reject. It never receives lifespan events, which go to the router directly (see [In front of host routing](#in-front-of-host-routing)) |
 
 The other keywords are those of `FastMCP.run_http_async`. With
 `host_origin_protection` enabled, `allowed_hosts` must list every public

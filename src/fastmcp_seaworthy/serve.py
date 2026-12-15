@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from fastmcp.server.auth.auth import AuthProvider
     from fastmcp.server.http import HostOriginProtection
     from starlette.middleware import Middleware
+    from starlette.types import ASGIApp, Receive, Scope, Send
 
     from .storage import ClientStorage
 
@@ -41,6 +42,42 @@ construction and advertises it everywhere -- resource metadata,
 authorization-server metadata, the IdP ``redirect_uri``, minted token claims.
 Returning ``None`` serves that hostname unauthenticated.
 """
+
+
+AppWrapper = Callable[["ASGIApp"], "ASGIApp"]
+"""Wraps the host router in a layer of the caller's, for ``wrap_app``.
+
+Called once with the router; returns the app that receives every ``http`` and
+``websocket`` scope in its place.
+"""
+
+
+class _OuterApp:
+    """The served app when the caller wraps the router in a layer of its own.
+
+    ``http`` and ``websocket`` scopes go to the wrapped app, ``lifespan`` to
+    the router itself. The children's session managers start in the router's
+    lifespan, so a wrapper that forgot to hand lifespan events on would serve
+    an app in which no MCP request can succeed; keeping lifespan out of the
+    wrapper's hands rules that out.
+    """
+
+    def __init__(self, router: ASGIApp, wrapped: ASGIApp) -> None:
+        self._router = router
+        self._wrapped = wrapped
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            await self._router(scope, receive, send)
+        else:
+            await self._wrapped(scope, receive, send)
+
+
+def _wrapped(router: ASGIApp, wrap_app: AppWrapper | None) -> ASGIApp:
+    """The app to serve: ``router`` itself, or the caller's layer around it."""
+    if wrap_app is None:
+        return router
+    return _OuterApp(router, wrap_app(router))
 
 
 def _check_max_request_body_size(value: object) -> None:
@@ -196,6 +233,7 @@ async def serve_http(
     allowed_origins: Sequence[str] | None = None,
     session_idle_timeout: float | Literal["auto"] | None = None,
     max_request_body_size: int | None = None,
+    wrap_app: AppWrapper | None = None,
 ) -> None:
     """Serve ``server`` under every base URL until uvicorn stops.
 
@@ -236,6 +274,17 @@ async def serve_http(
         allowed_origins: See :func:`build_host_router`.
         session_idle_timeout: See :func:`build_host_router`.
         max_request_body_size: See :func:`build_host_router`.
+        wrap_app: Puts a layer of the caller's in front of host routing:
+            called once with the router, it returns the ASGI app that is
+            served in its place. That app receives every ``http`` and
+            ``websocket`` scope before the router and before FastMCP's
+            Host/Origin guard, including the requests they reject -- the place
+            for health routes that must answer whatever ``Host`` a probe
+            sends, and for a correlation ID or an access log that covers
+            every request. ``middleware`` cannot do that: it runs inside each
+            hostname's app, behind both. The wrapper never receives a
+            ``lifespan`` scope: lifespan events go to the router directly, so
+            the children start whatever the wrapper does with them.
 
     Raises:
         ValueError: For an argument :func:`build_host_router` refuses, before
@@ -264,7 +313,7 @@ async def serve_http(
     if client_storage is not None:
         await client_storage.open()
     try:
-        app = build_host_router(
+        router = build_host_router(
             server,
             base_urls,
             auth_for,
@@ -278,6 +327,7 @@ async def serve_http(
             session_idle_timeout=session_idle_timeout,
             max_request_body_size=max_request_body_size,
         )
+        app = _wrapped(router, wrap_app)
 
         if show_banner:
             log_server_banner(server=server)

@@ -5,11 +5,13 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 import pytest
 from fastmcp import FastMCP
 
 from fastmcp_seaworthy import serve
 from fastmcp_seaworthy.host_router import HostRouter
+from tests.test_host_router_integration import _initialize_body, _post_mcp, running
 
 PRIMARY = "https://mcp.example.io"
 ALIAS = "https://mcp.example.com"
@@ -320,3 +322,115 @@ class TestServeHttp:
 
         assert events == []
         uvicorn_mod.Server.assert_not_called()
+
+
+async def _served_app(server: FastMCP, base_urls, **kwargs):
+    """The app ``serve_http`` hands to uvicorn, without starting uvicorn."""
+    with patch.object(serve, "uvicorn") as uvicorn_mod:
+        uvicorn_mod.Server.return_value.serve = AsyncMock()
+        await serve.serve_http(
+            server, base_urls, lambda _: None, show_banner=False, **kwargs
+        )
+    return uvicorn_mod.Config.call_args.args[0]
+
+
+async def _get(app, path: str, host: str):
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        return await client.get(path, headers={"Host": host})
+
+
+GUARDED = {
+    "host_origin_protection": True,
+    "allowed_hosts": ["mcp.example.io", "mcp.example.com"],
+}
+"""FastMCP's Host/Origin guard in strict mode, admitting the two hostnames."""
+
+
+class TestWrapApp:
+    """A layer of the caller's in front of host routing and FastMCP's guard."""
+
+    async def test_the_wrapper_answers_before_the_guard(self):
+        """A health route in the wrapper answers a probe addressing the pod
+        IP, which the guard refuses on every route inside the apps."""
+
+        def with_livez(app):
+            async def outer(scope, receive, send):
+                if scope["type"] == "http" and scope["path"] == "/livez":
+                    await send(
+                        {"type": "http.response.start", "status": 200, "headers": []}
+                    )
+                    await send({"type": "http.response.body", "body": b"alive"})
+                    return
+                await app(scope, receive, send)
+
+            return outer
+
+        server = FastMCP(name="s")
+        app = await _served_app(
+            server, [PRIMARY, ALIAS], wrap_app=with_livez, **GUARDED
+        )
+
+        async with server._lifespan_manager(), running(app):
+            probe = await _get(app, "/livez", "10.0.0.7")
+            assert (probe.status_code, probe.text) == (200, "alive")
+            refused = await _post_mcp(app, "10.0.0.7", _initialize_body())
+            assert refused.status_code == 421
+            served = await _post_mcp(app, "mcp.example.com", _initialize_body())
+            assert served.status_code == 200, served.text
+
+    async def test_the_wrapper_sees_rejected_requests_but_no_lifespan(self):
+        seen: list[tuple[str, int | None]] = []
+
+        def recording(app):
+            async def outer(scope, receive, send):
+                async def record(message):
+                    if message["type"] == "http.response.start":
+                        seen.append((scope["type"], message["status"]))
+                    await send(message)
+
+                if scope["type"] != "http":
+                    seen.append((scope["type"], None))
+                await app(scope, receive, record)
+
+            return outer
+
+        server = FastMCP(name="s")
+        app = await _served_app(server, [PRIMARY, ALIAS], wrap_app=recording, **GUARDED)
+
+        async with server._lifespan_manager(), running(app):
+            await _post_mcp(app, "10.0.0.7", _initialize_body())
+            await _post_mcp(app, "mcp.example.io", _initialize_body())
+
+        assert seen == [("http", 421), ("http", 200)]
+
+    async def test_a_wrapper_that_drops_lifespan_cannot_break_startup(self):
+        def lifespan_blind(app):
+            async def outer(scope, receive, send):
+                if scope["type"] == "lifespan":
+                    raise AssertionError("the wrapper must not receive lifespan")
+                await app(scope, receive, send)
+
+            return outer
+
+        server = FastMCP(name="s")
+        app = await _served_app(server, [PRIMARY, ALIAS], wrap_app=lifespan_blind)
+
+        async with server._lifespan_manager(), running(app):
+            for host in ("mcp.example.io", "mcp.example.com"):
+                served = await _post_mcp(app, host, _initialize_body())
+                assert served.status_code == 200, (host, served.text)
+
+    async def test_the_wrapper_is_applied_once_around_the_whole_router(self):
+        wrap_app = MagicMock(side_effect=lambda app: app)
+        with patch.object(serve, "HostRouter") as router_cls:
+            await _served_app(FastMCP(name="s"), [PRIMARY, ALIAS], wrap_app=wrap_app)
+
+        wrap_app.assert_called_once_with(router_cls.return_value)
+
+    async def test_without_a_wrapper_the_router_itself_is_served(self):
+        with patch.object(serve, "HostRouter") as router_cls:
+            app = await _served_app(FastMCP(name="s"), [PRIMARY, ALIAS])
+
+        assert app is router_cls.return_value
