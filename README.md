@@ -584,42 +584,46 @@ Read by `OAuthStateSettings.from_env()`, except `ALLOWED_CLIENT_IDS`,
 the reader refuses stops the server at startup, with an error that names the
 variable.
 
+The Secret column marks the variables whose values are secrets: take them from
+a secret store, never from a plain configuration file such as a Kubernetes
+ConfigMap. Their values appear in no log line and no error message.
+
 The table is generated from the catalog in `fastmcp_seaworthy.settings`, which
 a downstream package can extend with settings of its own (see
 [`fastmcp_seaworthy.settings`](#fastmcp_seaworthysettings)).
 
 <!-- settings-table:start (generated: python -m fastmcp_seaworthy.settings) -->
 
-| Variable | Default | Valid values | Description |
-| --- | --- | --- | --- |
-| `JWT_SIGNING_KEY` | unset | at least 32 characters | Secret the server signs its tokens with and derives the store's encryption key from, e.g. from `secrets.token_urlsafe(32)`. Keep it in a secret store and stable across deployments. Unset, FastMCP derives both from the upstream client secret. Required with any `STORE_BACKEND` other than `file`. |
-| `STORE_BACKEND` | `file` | `file`, `dynamodb`, `postgres` | Where the OAuth state lives: FastMCP's own encrypted file store, a DynamoDB table or a PostgreSQL table. An unknown value is an error, not a fallback to `file`. |
-| `STORE_DYNAMODB_TABLE` | unset | a table name | DynamoDB table name. Required for `STORE_BACKEND=dynamodb`. |
-| `STORE_DYNAMODB_REGION` | unset | an AWS region | AWS region of the table. Unset, the AWS SDK's usual chain decides. |
-| `STORE_DYNAMODB_AUTO_CREATE` | `false` | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | Create a missing table at startup. Off, a missing table fails the rollout and the server needs no `dynamodb:CreateTable`. |
-| `STORE_POSTGRES_URL` | unset | `postgresql://` or `postgres://` URL with user name and password percent-encoded | PostgreSQL connection URL, `postgresql://user:password@db.example.com:5432/appdb`; libpq query parameters such as `?sslmode=require` are passed on to asyncpg. Required for `STORE_BACKEND=postgres`. Percent-encode `@`, `/`, `?` and `#` in the user name and password (`%40`, `%2F`, `%3F`, `%23`). Never logged (see [PostgreSQL table](#postgresql-table)). |
-| `STORE_POSTGRES_TABLE` | `fastmcp_oauth_state` | `table` or `schema.table`; each part lowercase letters, digits and underscores, not starting with a digit, at most 63 characters | Table name (see [PostgreSQL table](#postgresql-table)). Unqualified, it lives in the schema the connection's `search_path` resolves it to. |
-| `STORE_POSTGRES_AUTO_CREATE` | `false` | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | Create a missing table at startup. Off, a missing table fails the rollout and the server's role needs no `CREATE` on the schema. |
-| `ALLOWED_CLIENT_IDS` | unset | `client_id`s and `https://` URLs ending in `/`, separated by commas or whitespace | The OAuth clients the server accepts: exact `client_id`s, or `https://` URLs ending in `/` that allow every `client_id` under them (see [Limiting which clients connect](#limiting-which-clients-connect)). Unset, every client is accepted and DCR stays open (see `DCR_ENABLED`). Set, DCR is off. |
-| `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` | unset | redirect URI patterns of FastMCP's `allowed_client_redirect_uris`, separated by commas or whitespace | The redirect URIs a client sending the `client_id` of the upstream application's static client may use (e.g. `http://localhost:*`). Required when `ALLOWED_CLIENT_IDS` allows the upstream `client_id`, and applied to that client only (see [The upstream `client_id`](#the-upstream-client_id)). |
-| `DCR_ENABLED` | `auto` | `auto`, `true`, `false`, in any case | Whether the server offers Dynamic Client Registration (see [DCR clients](#dcr-clients)). `auto` offers it exactly when `ALLOWED_CLIENT_IDS` is unset. `true` together with `ALLOWED_CLIENT_IDS` is an error at startup. |
-| `DCR_MAX_REGISTRATIONS_PER_IP` | `10` | `0` or more; `0` means no limit | Registrations one source address (an IPv4 address or an IPv6 /64) may make per quota window while DCR is on. |
-| `DCR_MAX_REGISTRATIONS` | `100` | `0` or more; `0` means no limit | Registrations all sources together may make per quota window while DCR is on. |
-| `DCR_QUOTA_WINDOW_SECONDS` | `3600` | `1` or more | Length of the fixed window both quotas count in, in seconds. |
-| `DCR_UNUSED_REGISTRATION_TTL_SECONDS` | `2592000` (30 days) | `0` or more; `0` means registrations never expire | Seconds a registration stays in the store before its client got a first token. |
-| `OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS` | `900` | `1` to `900` | Lifetime of the access tokens the server issues, in seconds (see [Hardening the token state](#hardening-the-token-state)). |
-| `OAUTH_AUTHORIZATION_CODE_EXPIRY_SECONDS` | `60` | `1` to `60` | Lifetime of the authorization codes the server issues, in seconds. |
-| `OAUTH_REFRESH_GRACE_SECONDS` | `5` | `0` to `60`; `0` ends the grant on any reuse | How long after a refresh the previous refresh token may be presented once more and gets the same new pair, in seconds. Later, its reuse ends the grant. |
-| `OAUTH_MAX_REQUEST_BODY_BYTES` | `65536` | `0` or more; `0` means no limit | Largest request body the OAuth routes accept. |
-| `OAUTH_MAX_PENDING_AUTHORIZATIONS` | `10` | `0` or more; `0` means no limit | Authorizations one client may start from one source address (an IPv4 address or an IPv6 /64) within 15 minutes. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
-| `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | `60` | `0` or more; `0` means no limit | Requests one source address (an IPv4 address or an IPv6 /64) may send to `/token` per rate-limit window. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
-| `OAUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | `1` or more | Length of the fixed window `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` counts in, in seconds. |
-| `UPSTREAM_PROVIDER` | unset | `cognito`, `keycloak`, `entra` | Preset for the identity provider users sign in at, for `UpstreamSettings.build`. Unset, the server builds its auth provider itself, and the other `UPSTREAM_*` variables must be unset too. |
-| `UPSTREAM_ISSUER_URL` | unset | an `https://` issuer URL | The identity provider's issuer; its discovery document is read from `<issuer>/.well-known/openid-configuration` at startup. Cognito: `https://cognito-idp.<region>.amazonaws.com/<user-pool-id>`. Keycloak: `https://<host>/realms/<realm>` (`http://` only for localhost). Entra ID: `https://login.microsoftonline.com/<tenant>/v2.0`, one tenant, by ID or domain. Required with `UPSTREAM_PROVIDER`. |
-| `UPSTREAM_CLIENT_ID` | unset | a client ID | The server's client ID at the identity provider. Required with `UPSTREAM_PROVIDER`. |
-| `UPSTREAM_CLIENT_SECRET` | unset | a client secret | The server's client secret at the identity provider. Required for Cognito; for Keycloak and Entra ID only for a confidential client. |
-| `UPSTREAM_REQUIRED_SCOPES` | `openid` (Cognito, Keycloak) | scopes, separated by spaces or commas | Scopes every upstream access token must carry. Entra ID has no default and needs at least one scope of the app's own API, named without its identifier URI, such as `read`. |
-| `UPSTREAM_AUDIENCE` | unset | an audience | Keycloak: the `aud` every access token must carry (add an audience mapper); unset, `aud` is not checked. Entra ID: the app's identifier URI, default `api://<client-id>`; set the app's `accessTokenAcceptedVersion` to 2. Cognito: must be unset, its access tokens have no `aud` and their `client_id` claim is checked against `UPSTREAM_CLIENT_ID`. |
+| Variable | Default | Secret | Valid values | Description |
+| --- | --- | --- | --- | --- |
+| `JWT_SIGNING_KEY` | unset | yes | at least 32 characters | Secret the server signs its tokens with and derives the store's encryption key from, e.g. from `secrets.token_urlsafe(32)`. Keep it in a secret store and stable across deployments. Unset, FastMCP derives both from the upstream client secret. Required with any `STORE_BACKEND` other than `file`. |
+| `STORE_BACKEND` | `file` | no | `file`, `dynamodb`, `postgres` | Where the OAuth state lives: FastMCP's own encrypted file store, a DynamoDB table or a PostgreSQL table. An unknown value is an error, not a fallback to `file`. |
+| `STORE_DYNAMODB_TABLE` | unset | no | a table name | DynamoDB table name. Required for `STORE_BACKEND=dynamodb`. |
+| `STORE_DYNAMODB_REGION` | unset | no | an AWS region | AWS region of the table. Unset, the AWS SDK's usual chain decides. |
+| `STORE_DYNAMODB_AUTO_CREATE` | `false` | no | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | Create a missing table at startup. Off, a missing table fails the rollout and the server needs no `dynamodb:CreateTable`. |
+| `STORE_POSTGRES_URL` | unset | yes | `postgresql://` or `postgres://` URL with user name and password percent-encoded | PostgreSQL connection URL, `postgresql://user:password@db.example.com:5432/appdb`; libpq query parameters such as `?sslmode=require` are passed on to asyncpg. Required for `STORE_BACKEND=postgres`. Percent-encode `@`, `/`, `?` and `#` in the user name and password (`%40`, `%2F`, `%3F`, `%23`). Never logged (see [PostgreSQL table](#postgresql-table)). |
+| `STORE_POSTGRES_TABLE` | `fastmcp_oauth_state` | no | `table` or `schema.table`; each part lowercase letters, digits and underscores, not starting with a digit, at most 63 characters | Table name (see [PostgreSQL table](#postgresql-table)). Unqualified, it lives in the schema the connection's `search_path` resolves it to. |
+| `STORE_POSTGRES_AUTO_CREATE` | `false` | no | `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off` | Create a missing table at startup. Off, a missing table fails the rollout and the server's role needs no `CREATE` on the schema. |
+| `ALLOWED_CLIENT_IDS` | unset | no | `client_id`s and `https://` URLs ending in `/`, separated by commas or whitespace | The OAuth clients the server accepts: exact `client_id`s, or `https://` URLs ending in `/` that allow every `client_id` under them (see [Limiting which clients connect](#limiting-which-clients-connect)). Unset, every client is accepted and DCR stays open (see `DCR_ENABLED`). Set, DCR is off. |
+| `ALLOWED_UPSTREAM_CLIENT_REDIRECT_URIS` | unset | no | redirect URI patterns of FastMCP's `allowed_client_redirect_uris`, separated by commas or whitespace | The redirect URIs a client sending the `client_id` of the upstream application's static client may use (e.g. `http://localhost:*`). Required when `ALLOWED_CLIENT_IDS` allows the upstream `client_id`, and applied to that client only (see [The upstream `client_id`](#the-upstream-client_id)). |
+| `DCR_ENABLED` | `auto` | no | `auto`, `true`, `false`, in any case | Whether the server offers Dynamic Client Registration (see [DCR clients](#dcr-clients)). `auto` offers it exactly when `ALLOWED_CLIENT_IDS` is unset. `true` together with `ALLOWED_CLIENT_IDS` is an error at startup. |
+| `DCR_MAX_REGISTRATIONS_PER_IP` | `10` | no | `0` or more; `0` means no limit | Registrations one source address (an IPv4 address or an IPv6 /64) may make per quota window while DCR is on. |
+| `DCR_MAX_REGISTRATIONS` | `100` | no | `0` or more; `0` means no limit | Registrations all sources together may make per quota window while DCR is on. |
+| `DCR_QUOTA_WINDOW_SECONDS` | `3600` | no | `1` or more | Length of the fixed window both quotas count in, in seconds. |
+| `DCR_UNUSED_REGISTRATION_TTL_SECONDS` | `2592000` (30 days) | no | `0` or more; `0` means registrations never expire | Seconds a registration stays in the store before its client got a first token. |
+| `OAUTH_ACCESS_TOKEN_EXPIRY_SECONDS` | `900` | no | `1` to `900` | Lifetime of the access tokens the server issues, in seconds (see [Hardening the token state](#hardening-the-token-state)). |
+| `OAUTH_AUTHORIZATION_CODE_EXPIRY_SECONDS` | `60` | no | `1` to `60` | Lifetime of the authorization codes the server issues, in seconds. |
+| `OAUTH_REFRESH_GRACE_SECONDS` | `5` | no | `0` to `60`; `0` ends the grant on any reuse | How long after a refresh the previous refresh token may be presented once more and gets the same new pair, in seconds. Later, its reuse ends the grant. |
+| `OAUTH_MAX_REQUEST_BODY_BYTES` | `65536` | no | `0` or more; `0` means no limit | Largest request body the OAuth routes accept. |
+| `OAUTH_MAX_PENDING_AUTHORIZATIONS` | `10` | no | `0` or more; `0` means no limit | Authorizations one client may start from one source address (an IPv4 address or an IPv6 /64) within 15 minutes. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
+| `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` | `60` | no | `0` or more; `0` means no limit | Requests one source address (an IPv4 address or an IPv6 /64) may send to `/token` per rate-limit window. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS`, or all users share the proxy's budget. |
+| `OAUTH_RATE_LIMIT_WINDOW_SECONDS` | `60` | no | `1` or more | Length of the fixed window `OAUTH_MAX_TOKEN_REQUESTS_PER_IP` counts in, in seconds. |
+| `UPSTREAM_PROVIDER` | unset | no | `cognito`, `keycloak`, `entra` | Preset for the identity provider users sign in at, for `UpstreamSettings.build`. Unset, the server builds its auth provider itself, and the other `UPSTREAM_*` variables must be unset too. |
+| `UPSTREAM_ISSUER_URL` | unset | no | an `https://` issuer URL | The identity provider's issuer; its discovery document is read from `<issuer>/.well-known/openid-configuration` at startup. Cognito: `https://cognito-idp.<region>.amazonaws.com/<user-pool-id>`. Keycloak: `https://<host>/realms/<realm>` (`http://` only for localhost). Entra ID: `https://login.microsoftonline.com/<tenant>/v2.0`, one tenant, by ID or domain. Required with `UPSTREAM_PROVIDER`. |
+| `UPSTREAM_CLIENT_ID` | unset | no | a client ID | The server's client ID at the identity provider. Required with `UPSTREAM_PROVIDER`. |
+| `UPSTREAM_CLIENT_SECRET` | unset | yes | a client secret | The server's client secret at the identity provider. Required for Cognito; for Keycloak and Entra ID only for a confidential client. |
+| `UPSTREAM_REQUIRED_SCOPES` | `openid` (Cognito, Keycloak) | no | scopes, separated by spaces or commas | Scopes every upstream access token must carry. Entra ID has no default and needs at least one scope of the app's own API, named without its identifier URI, such as `read`. |
+| `UPSTREAM_AUDIENCE` | unset | no | an audience | Keycloak: the `aud` every access token must carry (add an audience mapper); unset, `aud` is not checked. Entra ID: the app's identifier URI, default `api://<client-id>`; set the app's `accessTokenAcceptedVersion` to 2. Cognito: must be unset, its access tokens have no `aud` and their `client_id` claim is checked against `UPSTREAM_CLIENT_ID`. |
 
 <!-- settings-table:end -->
 
@@ -872,7 +876,7 @@ catalogued default, and a refused value names its variable.
 | --- | --- |
 | `Setting(name, reader, attribute, default, valid, description, shown_default=None, secret=False)` | One variable: the `from_env` that reads it, the attribute its value lands on (dotted for a nested object), the default, the valid values, and a Markdown description. Frozen dataclass |
 | `SETTINGS` | Every `Setting` this package reads, in the order of the table |
-| `markdown_table(settings)` | Renders settings as the table above. A downstream package passes `(*SETTINGS, *its_own)` to document all of them in one table |
+| `markdown_table(settings, *, secret_column=True)` | Renders settings as the table above, with a Secret column that says `yes` for an entry with `secret=True` and `no` otherwise; `secret_column=False` leaves that column out. A downstream package passes `(*SETTINGS, *its_own)` to document all of them in one table |
 | `reads(from_env, environ=None)` | Returns the variables `from_env` asks for, called with `environ` (default empty), so a downstream package can hold its own readers to its catalog entries. Raises `TypeError` for a reader that iterates the environment instead of asking by name |
 | `setting(name, settings=SETTINGS)` | Returns the entry of `name`; raises `KeyError` for one not catalogued |
 | `attribute_of(obj, setting)` | Follows `setting.attribute` on the object its reader returned |

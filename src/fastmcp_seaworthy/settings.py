@@ -60,7 +60,8 @@ class Setting:
         shown_default: How the README shows the default, where the value
             itself would mislead (``auto`` rather than ``None``). Unset, it
             is derived from ``default``.
-        secret: The value must never appear in a log or an error.
+        secret: The value must never appear in a log or an error. The table
+            marks it in its Secret column.
     """
 
     name: str
@@ -448,25 +449,30 @@ def _cell(text: str) -> str:
     return " ".join(text.splitlines()).replace("|", "\\|")
 
 
-def markdown_table(settings: Iterable[Setting]) -> str:
+def markdown_table(settings: Iterable[Setting], *, secret_column: bool = True) -> str:
     """Render ``settings`` as the Markdown table the README shows.
+
+    The Secret column says ``yes`` for a setting whose value must come from a
+    secret store and never from a plain configuration file
+    (:attr:`Setting.secret`), ``no`` for every other one. ``secret_column=False``
+    leaves the column out, for a document that keeps the four columns the
+    table had before.
 
     A ``|`` in a cell is escaped and a line break becomes a space, so text of a
     downstream entry cannot split a row.
     """
+    header = ["Variable", "Default", "Valid values", "Description"]
+    if secret_column:
+        header.insert(2, "Secret")
     rows = [
-        "| Variable | Default | Valid values | Description |",
-        "| --- | --- | --- | --- |",
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join("---" for _ in header) + " |",
     ]
-    rows.extend(
-        "| "
-        + " | ".join(
-            _cell(cell)
-            for cell in (f"`{s.name}`", s.default_text, s.valid, s.description)
-        )
-        + " |"
-        for s in settings
-    )
+    for s in settings:
+        cells = [f"`{s.name}`", s.default_text, s.valid, s.description]
+        if secret_column:
+            cells.insert(2, "yes" if s.secret else "no")
+        rows.append("| " + " | ".join(_cell(cell) for cell in cells) + " |")
     return "\n".join(rows) + "\n"
 
 

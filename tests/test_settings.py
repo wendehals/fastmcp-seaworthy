@@ -194,7 +194,7 @@ class TestHelpers:
         table = markdown_table((*SETTINGS, extra))
         assert table.startswith(markdown_table(SETTINGS))
         assert table.endswith(
-            "| `MY_SERVER_GREETING` | `hello` | any text | "
+            "| `MY_SERVER_GREETING` | `hello` | no | any text | "
             "What the server says first. |\n"
         )
         assert setting("MY_SERVER_GREETING", (*SETTINGS, extra)) is extra
@@ -227,8 +227,35 @@ class TestHelpers:
     def test_a_pipe_or_line_break_cannot_split_a_row(self):
         entry = Setting("X", "r", "x", 1, "a | b", "first\nsecond")
         assert markdown_table([entry]).splitlines()[-1] == (
-            "| `X` | `1` | a \\| b | first second |"
+            "| `X` | `1` | no | a \\| b | first second |"
         )
+
+    def test_the_table_says_which_settings_are_secrets(self):
+        table = markdown_table(
+            [
+                Setting("PLAIN", "r", "plain", 1, "v", "d"),
+                Setting("HIDDEN", "r", "hidden", None, "v", "d", secret=True),
+            ]
+        ).splitlines()
+        assert table[:2] == [
+            "| Variable | Default | Secret | Valid values | Description |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        assert table[2] == "| `PLAIN` | `1` | no | v | d |"
+        assert table[3] == "| `HIDDEN` | unset | yes | v | d |"
+
+    def test_the_readme_marks_every_secret_of_the_catalog(self):
+        rows = markdown_table(SETTINGS).splitlines()[2:]
+        marked = {row.split("|")[1].strip(" `") for row in rows if "| yes |" in row}
+        assert marked == {entry.name for entry in SETTINGS if entry.secret}
+
+    def test_the_secret_column_can_be_left_out(self):
+        entry = Setting("HIDDEN", "r", "hidden", None, "v", "d", secret=True)
+        assert markdown_table([entry], secret_column=False).splitlines() == [
+            "| Variable | Default | Valid values | Description |",
+            "| --- | --- | --- | --- |",
+            "| `HIDDEN` | unset | v | d |",
+        ]
 
     @pytest.mark.parametrize(
         ("default", "shown"),
