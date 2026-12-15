@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import signal
 from contextlib import asynccontextmanager, contextmanager
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
@@ -1110,3 +1112,308 @@ class TestGracefulShutdown:
 
         assert events == []
         uvicorn_mod.Server.assert_not_called()
+
+
+SERVING_ONLY = {
+    "client_storage",
+    "show_banner",
+    "host",
+    "port",
+    "log_level",
+    "uvicorn_config",
+    "stateless",
+    "on_shutdown_requested",
+    "shutdown_delay",
+    "drain_timeout",
+}
+"""The keywords of ``serve_http`` that say how to serve, not what the app is."""
+
+
+async def _call_ping(app, host: str) -> httpx2.Response:
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        return await client.post(
+            "/mcp", headers={**MCP_HEADERS, "Host": host}, json=_tool_call("ping")
+        )
+
+
+def _counting_lifespans(app) -> list[str]:
+    """Record when each child app of the router in ``app`` starts and stops."""
+    events: list[str] = []
+    router = getattr(app, "_router", app)
+    for index, child in enumerate(router._children):
+        # ``lifespan`` is a read-only view of the Starlette router's context.
+        original = child.router.lifespan_context
+
+        def lifespan(inner, original=original, index=index):
+            @asynccontextmanager
+            async def counted():
+                async with original(inner):
+                    events.append(f"start {index}")
+                    try:
+                        yield
+                    finally:
+                        events.append(f"stop {index}")
+
+            return counted()
+
+        child.router.lifespan_context = lifespan
+    return events
+
+
+def _leaves(error: BaseException) -> list[BaseException]:
+    """The errors inside ``error``, exception groups taken apart."""
+    if isinstance(error, BaseExceptionGroup):
+        return [leaf for inner in error.exceptions for leaf in _leaves(inner)]
+    return [error]
+
+
+class TestBuildApp:
+    def test_it_takes_every_app_shaping_keyword_of_serve_http(self):
+        """Neither may gain a keyword the other lacks, or the in-process app
+        stops being the served one."""
+        build = inspect.signature(serve.build_app).parameters
+        served = inspect.signature(serve.serve_http).parameters
+
+        assert set(build) <= set(served)
+        assert set(served) - set(build) == SERVING_ONLY
+        for name, parameter in build.items():
+            assert parameter.kind == served[name].kind, name
+            assert parameter.default == served[name].default, name
+            assert parameter.annotation == served[name].annotation, name
+
+    def test_it_is_what_serve_http_builds(self):
+        with patch.object(serve, "build_host_router") as build_router:
+            app = serve.build_app(
+                FastMCP(name="s"), [PRIMARY], lambda _: None, strict_hosts=True
+            )
+
+        assert app is build_router.return_value
+        assert build_router.call_args.kwargs["strict_hosts"] is True
+
+    async def test_serve_http_serves_the_app_from_build_app(self):
+        wrap_app = MagicMock()
+        with (
+            patch.object(serve, "build_app") as build_app,
+            fake_uvicorn() as uvicorn_mod,
+        ):
+            await serve.serve_http(
+                _fake_server(),
+                [PRIMARY, ALIAS],
+                lambda _: None,
+                show_banner=False,
+                path="/custom",
+                max_request_body_size=1024,
+                trusted_proxies="10.0.0.0/8",
+                strict_hosts=True,
+                wrap_app=wrap_app,
+                stateless=True,
+            )
+
+        assert uvicorn_mod.Config.call_args.args[0].app is build_app.return_value
+        assert build_app.call_args.kwargs == {
+            "path": "/custom",
+            "json_response": None,
+            "stateless_http": True,
+            "middleware": None,
+            "host_origin_protection": None,
+            "allowed_hosts": None,
+            "allowed_origins": None,
+            "session_idle_timeout": None,
+            "max_request_body_size": 1024,
+            "trusted_proxies": "10.0.0.0/8",
+            "strict_hosts": True,
+            "wrap_app": wrap_app,
+        }
+
+    def test_it_is_exported_from_the_package(self):
+        import fastmcp_seaworthy
+
+        assert fastmcp_seaworthy.build_app is serve.build_app
+        assert fastmcp_seaworthy.running_app is serve.running_app
+
+
+class TestRunningApp:
+    """The served app in-process: no uvicorn, no port, no private FastMCP API
+    in the caller."""
+
+    async def test_a_tool_is_called_on_every_hostname(self):
+        server = Held().server
+        app = serve.build_app(
+            server,
+            [PRIMARY, ALIAS],
+            lambda _: None,
+            stateless_http=True,
+            json_response=True,
+        )
+        lifespans = _counting_lifespans(app)
+
+        async with serve.running_app(server, app) as running_app:
+            assert running_app is app
+            assert lifespans == ["start 0", "start 1"]
+            for host in ("mcp.example.io", "mcp.example.com"):
+                response = await _call_ping(app, host)
+                assert response.status_code == 200, (host, response.text)
+                assert "pong" in response.text
+
+        assert lifespans == ["start 0", "start 1", "stop 1", "stop 0"]
+
+    async def test_the_server_lifespan_runs_once_around_the_apps(self):
+        events: list[str] = []
+
+        @asynccontextmanager
+        async def lifespan(_server):
+            events.append("server start")
+            try:
+                yield {}
+            finally:
+                events.append("server stop")
+
+        server = FastMCP(name="s", lifespan=lifespan)
+        app = serve.build_app(server, [PRIMARY, ALIAS], lambda _: None)
+        events_of_apps = _counting_lifespans(app)
+
+        async with serve.running_app(server, app):
+            assert events == ["server start"]
+            assert events_of_apps == ["start 0", "start 1"]
+        assert events == ["server start", "server stop"]
+
+    async def test_the_app_can_be_run_again_after_it_stopped(self):
+        server = Held().server
+        app = serve.build_app(
+            server, [PRIMARY], lambda _: None, stateless_http=True, json_response=True
+        )
+
+        for _ in range(2):
+            async with serve.running_app(server, app):
+                assert (await _call_ping(app, "mcp.example.io")).status_code == 200
+
+    async def test_the_in_process_app_has_the_body_limit(self):
+        server = FastMCP(name="s")
+        app = serve.build_app(
+            server, [PRIMARY], lambda _: None, max_request_body_size=1024
+        )
+
+        async with serve.running_app(server, app):
+            too_large = await _post_mcp(
+                app, "mcp.example.io", _initialize_body(padding=2048)
+            )
+
+        assert too_large.status_code == 413
+
+    async def test_the_in_process_app_has_the_outer_wrapper(self):
+        def with_livez(app):
+            async def outer(scope, receive, send):
+                if scope["type"] == "http" and scope["path"] == "/livez":
+                    await send(
+                        {"type": "http.response.start", "status": 200, "headers": []}
+                    )
+                    await send({"type": "http.response.body", "body": b"alive"})
+                    return
+                await app(scope, receive, send)
+
+            return outer
+
+        server = FastMCP(name="s")
+        app = serve.build_app(server, [PRIMARY], lambda _: None, wrap_app=with_livez)
+
+        # Lifespan goes to the router although the wrapper never hands it on.
+        async with serve.running_app(server, app):
+            assert (await _get(app, "/livez", "10.0.0.7")).text == "alive"
+            served = await _post_mcp(app, "mcp.example.io", _initialize_body())
+            assert served.status_code == 200, served.text
+
+    async def test_the_in_process_app_honours_a_trusted_proxy(self):
+        server = FastMCP(name="s")
+        app = serve.build_app(
+            server,
+            [PRIMARY, ALIAS],
+            lambda base_url: InMemoryOAuthProvider(base_url=base_url),
+            trusted_proxies=["192.0.2.10"],
+        )
+
+        async def resource(peer: str) -> str:
+            transport = httpx2.ASGITransport(app=app, client=(peer, 40000))
+            async with httpx2.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                response = await client.get(
+                    PRM_PATH,
+                    headers={"Host": "10.0.0.7", "X-Forwarded-Host": "mcp.example.com"},
+                )
+            return response.json()["resource"]
+
+        async with serve.running_app(server, app):
+            assert await resource("192.0.2.10") == f"{ALIAS}/mcp"
+            assert await resource("198.51.100.9") == f"{PRIMARY}/mcp"
+
+    async def test_the_in_process_app_has_strict_hosts(self):
+        server = FastMCP(name="s")
+        app = serve.build_app(server, [PRIMARY], lambda _: None, strict_hosts=True)
+
+        async with serve.running_app(server, app):
+            assert (await _get(app, "/mcp", "localhost")).status_code == 421
+
+    async def test_a_failing_child_startup_raises_and_leaves_nothing_open(self):
+        events: list[str] = []
+        server = FastMCP(name="s")
+        app = serve.build_app(server, [PRIMARY, ALIAS], lambda _: None)
+        lifespans = _counting_lifespans(app)
+
+        @asynccontextmanager
+        async def broken():
+            raise RuntimeError("session manager unavailable")
+            yield
+
+        second_child: Any = getattr(app, "_children")[1]  # noqa: B009
+        second_child.router.lifespan_context = lambda _: broken()
+
+        with pytest.raises(Exception) as failed:
+            async with serve.running_app(server, app, client_storage=_storage(events)):
+                raise AssertionError("the block must not run")
+
+        # The first child's session manager, already started, unwinds through
+        # its task group, which wraps the error in an exception group.
+        assert [str(error) for error in _leaves(failed.value)] == [
+            "session manager unavailable"
+        ]
+        assert lifespans == ["start 0", "stop 0"]
+        assert events == ["open", "close"]
+
+    async def test_an_app_that_only_reports_a_failed_startup_raises_too(self):
+        async def app(scope, receive, send):
+            await receive()
+            await send({"type": "lifespan.startup.failed", "message": "no database"})
+
+        with pytest.raises(RuntimeError, match="startup failed: no database"):
+            async with serve.running_app(_fake_server(), app):
+                raise AssertionError("the block must not run")
+
+    async def test_the_store_is_open_around_the_running_app(self):
+        events: list[str] = []
+        server = FastMCP(name="s")
+        app = serve.build_app(server, [PRIMARY], lambda _: None)
+        lifespans = _counting_lifespans(app)
+        storage = _storage(events)
+        storage.open.side_effect = lambda: events.append(f"open {lifespans}")
+        storage.close.side_effect = lambda: events.append(f"close {lifespans}")
+
+        async with serve.running_app(server, app, client_storage=storage):
+            assert events == ["open []"]
+
+        # Opened before the app started, closed after it stopped.
+        assert events == ["open []", "close ['start 0', 'stop 0']"]
+
+    async def test_an_error_in_the_block_still_stops_everything(self):
+        events: list[str] = []
+        server = FastMCP(name="s")
+        app = serve.build_app(server, [PRIMARY], lambda _: None)
+        lifespans = _counting_lifespans(app)
+
+        with pytest.raises(KeyError):
+            async with serve.running_app(server, app, client_storage=_storage(events)):
+                raise KeyError("the test failed")
+
+        assert lifespans == ["start 0", "stop 0"]
+        assert events == ["open", "close"]

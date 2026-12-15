@@ -6,6 +6,10 @@ each with the auth provider the caller builds for that URL, behind a
 that router under uvicorn the way ``FastMCP.run_http_async`` runs a single app,
 and owns the lifecycle of an external OAuth state store.
 
+:func:`build_app` builds exactly the app :func:`serve_http` serves, and
+:func:`running_app` runs it in-process, without uvicorn and without a network
+port, so a test can send requests through the same layers a deployment has.
+
 The single-hostname case runs the same way with one child app, so a deployment
 that adds a hostname later changes configuration, not code paths.
 """
@@ -18,7 +22,8 @@ import ipaddress
 import logging
 import math
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
@@ -619,6 +624,221 @@ def build_host_router(
     )
 
 
+def build_app(
+    server: FastMCP,
+    base_urls: Sequence[str],
+    auth_for: AuthFactory,
+    /,
+    *,
+    path: str | None = None,
+    json_response: bool | None = None,
+    stateless_http: bool | None = None,
+    middleware: list[Middleware] | None = None,
+    host_origin_protection: HostOriginProtection | None = None,
+    allowed_hosts: Sequence[str] | None = None,
+    allowed_origins: Sequence[str] | None = None,
+    session_idle_timeout: float | Literal["auto"] | None = None,
+    max_request_body_size: int | None = None,
+    trusted_proxies: str | Sequence[str] | None = None,
+    strict_hosts: bool = False,
+    wrap_app: AppWrapper | None = None,
+) -> ASGIApp:
+    """Build the ASGI app :func:`serve_http` serves, without serving it.
+
+    The router of :func:`build_host_router` with the caller's layer around it:
+    every keyword of :func:`serve_http` that shapes the app, with the same
+    meaning and default, so an app built here with the keywords a deployment
+    passes to :func:`serve_http` answers as the deployed one does. Run it
+    with :func:`running_app`, for a test that sends requests through host
+    routing, FastMCP's guard, the body limit and the outer layer without
+    opening a port.
+
+    The app's lifespan must run before it can serve an MCP request, and the
+    FastMCP server's lifespan must be held open around it;
+    :func:`running_app` does both. A ``lifespan`` scope reaches the router
+    whatever ``wrap_app`` returns.
+
+    With ``trusted_proxies``, the peer the router judges is the one the
+    transport reports -- ``httpx.ASGITransport(client=...)`` in a test. A
+    caller that serves the app under its own uvicorn turns uvicorn's proxy
+    handling off (``proxy_headers=False``).
+
+    Args:
+        server: The FastMCP server backing every identity.
+        base_urls: Every public base URL to serve under, canonical first.
+        auth_for: Builds the auth provider for one base URL.
+        path: See :func:`build_host_router`.
+        json_response: See :func:`build_host_router`.
+        stateless_http: See :func:`build_host_router`.
+        middleware: See :func:`build_host_router`.
+        host_origin_protection: See :func:`build_host_router`.
+        allowed_hosts: See :func:`build_host_router`.
+        allowed_origins: See :func:`build_host_router`.
+        session_idle_timeout: See :func:`build_host_router`.
+        max_request_body_size: See :func:`build_host_router`.
+        trusted_proxies: See :func:`build_host_router`.
+        strict_hosts: See :func:`build_host_router`.
+        wrap_app: See :func:`serve_http`.
+
+    Raises:
+        ValueError: For an argument :func:`build_host_router` refuses.
+    """
+    router = build_host_router(
+        server,
+        base_urls,
+        auth_for,
+        path=path,
+        json_response=json_response,
+        stateless_http=stateless_http,
+        middleware=middleware,
+        host_origin_protection=host_origin_protection,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+        session_idle_timeout=session_idle_timeout,
+        max_request_body_size=max_request_body_size,
+        trusted_proxies=trusted_proxies,
+        strict_hosts=strict_hosts,
+    )
+    return _wrapped(router, wrap_app)
+
+
+@asynccontextmanager
+async def _open_storage(client_storage: ClientStorage | None) -> AsyncGenerator[None]:
+    """Hold the OAuth state store open, if there is one.
+
+    One store for every hostname. The providers of different hostnames are
+    separate OAuth identities but one server: a second store per hostname
+    would split one deployment's state, and a backend connection per hostname
+    would multiply its clients for nothing. FastMCP's default file store is
+    shared the same way -- its directory depends only on the signing key.
+    """
+    if client_storage is None:
+        yield
+        return
+    await client_storage.open()
+    try:
+        yield
+    finally:
+        await client_storage.close()
+
+
+@asynccontextmanager
+async def _server_lifespan(server: FastMCP) -> AsyncGenerator[None]:
+    """Hold the FastMCP server's lifespan open around the per-hostname apps.
+
+    The one place this package uses FastMCP's private lifespan manager, and
+    why fastmcp is capped below 5: the public per-app lifespans each enter
+    this same manager through their session manager, so they share one server
+    lifespan only because it is reference-counted -- a property no public API
+    promises. Holding it open here, as ``run_http_async`` does, keeps the
+    server lifespan running from before the first child starts until after
+    the last one stops. Switch to the public ``server.lifespan_context()``
+    once a fastmcp release ships it (PrefectHQ/fastmcp#5648, PR #6447).
+    """
+    async with server._lifespan_manager():
+        yield
+
+
+@asynccontextmanager
+async def _asgi_lifespan(app: ASGIApp) -> AsyncGenerator[None]:
+    """Run ``app``'s ASGI lifespan: startup on entering, shutdown on leaving.
+
+    What an ASGI server does for the app it serves, for an app nobody serves.
+    """
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    started = asyncio.Event()
+    failures: list[str] = []
+
+    async def send(message: Any) -> None:
+        if message["type"] == "lifespan.startup.complete":
+            started.set()
+        elif message["type"].endswith(".failed"):
+            failures.append(message.get("message", ""))
+
+    scope = {"type": "lifespan", "asgi": {"version": "3.0", "spec_version": "2.0"}}
+    lifespan = asyncio.ensure_future(app(scope, inbox.get, send))
+    await inbox.put({"type": "lifespan.startup"})
+    startup = asyncio.ensure_future(started.wait())
+    try:
+        await asyncio.wait({lifespan, startup}, return_when=asyncio.FIRST_COMPLETED)
+    except BaseException:
+        lifespan.cancel()
+        raise
+    finally:
+        startup.cancel()
+    if not started.is_set():
+        # The app ended instead of starting. Its own error says why; an app
+        # that only reported the failure gets one made of its message.
+        await lifespan
+        raise RuntimeError(
+            f"The app's lifespan startup failed: {failures[0]}"
+            if failures
+            else "The app ended its lifespan without starting"
+        )
+    try:
+        yield
+    finally:
+        await inbox.put({"type": "lifespan.shutdown"})
+        await lifespan
+    if failures:
+        raise RuntimeError(f"The app's lifespan shutdown failed: {failures[0]}")
+
+
+@asynccontextmanager
+async def running_app(
+    server: FastMCP,
+    app: ASGIApp,
+    *,
+    client_storage: ClientStorage | None = None,
+) -> AsyncGenerator[ASGIApp]:
+    """Run an app from :func:`build_app` in-process: no uvicorn, no network.
+
+    Everything :func:`serve_http` does around uvicorn: it opens
+    ``client_storage``, holds the FastMCP server's lifespan open, and runs the
+    app's ASGI lifespan -- startup on entering, shutdown on leaving -- which
+    starts and stops every hostname's session manager. Requests then go to
+    the app directly::
+
+        app = build_app(server, [base_url], auth_for, strict_hosts=True)
+        async with running_app(server, app) as app:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url=base_url) as c:
+                response = await c.post("/mcp", ...)
+
+    This is the supported way to run the lifespan of an app built here; no
+    caller needs FastMCP's private lifespan manager.
+
+    An external store's providers are built by ``auth_for`` in
+    :func:`build_app`, before the store is opened here. Building a provider
+    does not touch the store; using it does, and that happens inside the
+    block. :func:`serve_http` opens the store first, so that a store it
+    cannot reach stops the server before any provider exists.
+
+    One ``running_app`` per app at a time: an app's lifespan is not
+    re-entrant. Entering again after the block has ended is fine.
+
+    Args:
+        server: The FastMCP server the app was built over.
+        app: The app from :func:`build_app`, or a router from
+            :func:`build_host_router`.
+        client_storage: The store from
+            :func:`~fastmcp_seaworthy.storage.build_client_storage`, if any.
+            Opened on entering, before the app starts, and closed on leaving,
+            after it stopped.
+
+    Raises:
+        Exception: Whatever made a child app's startup fail, inside an
+            exception group when a child that had already started unwinds
+            through its task group. Nothing stays open then.
+    """
+    async with (
+        _open_storage(client_storage),
+        _server_lifespan(server),
+        _asgi_lifespan(app),
+    ):
+        yield app
+
+
 async def serve_http(
     server: FastMCP,
     base_urls: Sequence[str],
@@ -651,8 +871,9 @@ async def serve_http(
     """Serve ``server`` under every base URL until uvicorn stops.
 
     Mirrors ``FastMCP.run_http_async`` -- same settings fallbacks, same uvicorn
-    configuration, same keyword surface and more -- but serves the router from
-    :func:`build_host_router` instead of a single app. The keywords are spelled
+    configuration, same keyword surface and more -- but serves the app from
+    :func:`build_app`, a router over one app per hostname, instead of a
+    single app. The keywords are spelled
     out rather than forwarded so that this function, not uvicorn, decides what a
     caller may set: anything unrecognized fails at startup instead of being
     silently dropped. ``server``, ``base_urls`` and ``auth_for`` are
@@ -799,16 +1020,10 @@ async def serve_http(
         log_level if log_level is not None else fastmcp.settings.log_level
     ).lower()
 
-    # One store for every hostname, opened before any provider. The providers of
-    # different hostnames are separate OAuth identities but one server: a second
-    # store per hostname would split one deployment's state, and a backend
-    # connection per hostname would multiply its clients for nothing. FastMCP's
-    # default file store is shared the same way -- its directory depends only on
-    # the signing key.
-    if client_storage is not None:
-        await client_storage.open()
-    try:
-        router = build_host_router(
+    # Opened before any provider is built, so a store the server cannot reach
+    # stops it here rather than at the first sign-in.
+    async with _open_storage(client_storage):
+        app = build_app(
             server,
             base_urls,
             auth_for,
@@ -823,8 +1038,8 @@ async def serve_http(
             max_request_body_size=max_request_body_size,
             trusted_proxies=trusted_proxies,
             strict_hosts=strict_hosts,
+            wrap_app=wrap_app,
         )
-        app = _wrapped(router, wrap_app)
 
         if show_banner:
             log_server_banner(server=server)
@@ -845,16 +1060,10 @@ async def serve_http(
         if "log_config" not in config_kwargs and "log_level" not in config_kwargs:
             config_kwargs["log_level"] = resolved_log_level
 
+        # uvicorn runs the app's ASGI lifespan; the rest is what running_app
+        # does around an app nobody serves.
         with temporary_log_level(log_level):
-            # Private on purpose, and why fastmcp is capped below 5: the public
-            # per-app lifespans each enter this same manager through their
-            # session manager, so they share one server lifespan only because it
-            # is reference-counted -- a property no public API promises. Holding
-            # it open here, as run_http_async does, keeps the server lifespan
-            # running from before the first child starts until after the last
-            # one stops. Switch to the public server.lifespan_context() once a
-            # fastmcp release ships it (PrefectHQ/fastmcp#5648, PR #6447).
-            async with server._lifespan_manager():
+            async with _server_lifespan(server):
                 for base_url in base_urls:
                     logger.info(
                         "Serving MCP server at %s%s", base_url.rstrip("/"), mcp_path
@@ -879,6 +1088,3 @@ async def serve_http(
                     cancelled_requests=cancelled,
                     forced=uvicorn_server.forced,
                 )
-    finally:
-        if client_storage is not None:
-            await client_storage.close()

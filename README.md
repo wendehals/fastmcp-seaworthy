@@ -32,6 +32,8 @@ server that uses it.
   - [PostgreSQL table](#postgresql-table)
 - [API Reference](#api-reference)
   - [`serve_http`](#serve_http)
+  - [`build_app`](#build_app)
+  - [`running_app`](#running_app)
   - [`ServeOutcome`](#serveoutcome)
   - [`build_host_router`](#build_host_router)
   - [`ServingSettings`](#servingsettings)
@@ -928,6 +930,40 @@ The other keywords are those of `FastMCP.run_http_async`. With
 `host_origin_protection` enabled, `allowed_hosts` must list every public
 hostname, since one list applies to every identity's app.
 
+### `build_app`
+
+`build_app(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False, wrap_app=None)`
+— builds the ASGI app `serve_http` serves, without serving it: the host router
+with the `wrap_app` layer around it. It takes every keyword of `serve_http`
+that shapes the app, with the same meaning and default (a test compares the
+two signatures), so the app built here is the deployed one.
+
+### `running_app`
+
+`async with running_app(server, app, *, client_storage=None) as app` — runs an
+app from `build_app` in-process, without uvicorn and without a network port.
+It opens `client_storage`, holds the FastMCP server's lifespan open and runs
+the app's ASGI lifespan, startup on entering and shutdown on leaving; a failed
+startup raises. A test then sends requests through the same layers a
+deployment has:
+
+```python
+import httpx
+from fastmcp_seaworthy import build_app, running_app
+
+app = build_app(mcp, ["https://mcp.example.com"], auth_for, strict_hosts=True)
+async with running_app(mcp, app) as app:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://mcp.example.com"
+    ) as client:
+        response = await client.get("/.well-known/oauth-protected-resource/mcp")
+```
+
+One `running_app` per app at a time. With `trusted_proxies`, the peer the
+router judges is the one the transport reports
+(`httpx.ASGITransport(client=("10.0.0.7", 40000))`).
+
 ### `ServeOutcome`
 
 `ServeOutcome(signal=None, cancelled_requests=0, forced=False)` — what
@@ -942,9 +978,10 @@ hostname, since one list applies to every identity's app.
 ### `build_host_router`
 
 `build_host_router(server, base_urls, auth_for, /, *, path=None, json_response=None, stateless_http=None, middleware=None, host_origin_protection=None, allowed_hosts=None, allowed_origins=None, session_idle_timeout=None, max_request_body_size=None, trusted_proxies=None, strict_hosts=False)`
-— builds the `HostRouter` that `serve_http` serves, for callers that run the ASGI
-app themselves. Those callers hold `server._lifespan_manager()` open around it
-if the server lifespan must outlive the router, as `serve_http` does.
+— builds the `HostRouter` inside the app that `serve_http` serves, without the
+`wrap_app` layer; `build_app` builds the whole app. To run either without
+`serve_http`, use `running_app`, which holds the server lifespan open around
+it as `serve_http` does.
 `max_request_body_size` is the same limit as in `serve_http`; a value below 1
 or one that is not a whole number raises `ValueError`.
 With `trusted_proxies`, run the router with uvicorn's `proxy_headers=False`,

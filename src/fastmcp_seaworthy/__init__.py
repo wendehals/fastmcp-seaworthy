@@ -24,7 +24,9 @@ from .serve import (
     ServeOutcome,
     ServingSettings,
     ShutdownCallback,
+    build_app,
     build_host_router,
+    running_app,
     serve_http,
 )
 from .settings import SettingsError, Violation, Violations
@@ -59,10 +61,12 @@ __all__ = [
     "VerificationUnavailableMiddleware",
     "Violation",
     "Violations",
+    "build_app",
     "build_client_storage",
     "build_host_router",
     "check_distinct_hosts",
     "host_of",
+    "running_app",
     "serve_http",
     "shorten_client_id",
     "split_base_urls",
