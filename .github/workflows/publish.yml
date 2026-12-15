@@ -1,3 +1,7 @@
+# Modified in the fork github.com/wendehals/fastmcp-seaworthy (Apache-2.0,
+# section 4(b)): the job runs only in the upstream repository. The fork cannot
+# publish under the upstream name and releases through fork-release.yml instead;
+# see FORK.md.
 name: Publish to PyPI
 on:
   release:
@@ -6,6 +10,9 @@ on:
 
 jobs:
   pypi-publish:
+    # Only upstream publishes to PyPI. In the fork this job is skipped, also for
+    # GitHub Releases created by hand. Changed in the fork, see the notice above.
+    if: github.repository == 'stephaneberle9/fastmcp-seaworthy'
     name: Upload to PyPI
     runs-on: ubuntu-latest
     permissions:

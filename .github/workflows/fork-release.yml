@@ -1,0 +1,111 @@
+# Added in the fork github.com/wendehals/fastmcp-seaworthy; not part of the
+# upstream project. Licensed under Apache-2.0 like the rest of the repository.
+#
+# Releases the fork without PyPI: a tag with a PEP 440 local version label
+# (v0.3.0+fork.1) builds the wheel and sdist, attaches them to a GitHub Release
+# and has fork-index.yml regenerate the package index on GitHub Pages. See
+# FORK.md.
+name: Fork release
+
+on:
+  push:
+    tags:
+      # Only tags with a local version label; "+" is escaped because it is a
+      # special character in GitHub's filter patterns.
+      - 'v*\+*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and attach to a GitHub Release
+    if: github.repository != 'stephaneberle9/fastmcp-seaworthy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release and upload its assets
+      actions: write # start fork-index.yml
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check the tag
+        run: |
+          # v<release>+<local label>, lower case, as PEP 440 normalizes it, so
+          # the tag, the built version and the file names agree.
+          if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+)*\+[a-z0-9]+(\.[a-z0-9]+)*$ ]]; then
+            echo "::error::Tag $TAG is not v<release>+<local label>, e.g. v0.3.0+fork.1"
+            exit 1
+          fi
+          # Release only what main has: the commit must be on main.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $TAG points at a commit that is not on main"
+            exit 1
+          fi
+          # Released files are immutable: consumers' lockfiles record their
+          # hashes, so a rebuilt file would break every install.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::A release for $TAG exists already; tag a new local label instead"
+            exit 1
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.1.0
+
+      - name: Build
+        run: uv build
+
+      - name: Check the built version
+        run: |
+          expected="${TAG#v}"
+          shopt -s nullglob
+          wheels=(dist/fastmcp_seaworthy-"$expected"-*.whl)
+          sdists=(dist/fastmcp_seaworthy-"$expected".tar.gz)
+          if (( ${#wheels[@]} != 1 || ${#sdists[@]} != 1 )); then
+            echo "::error::Expected one wheel and one sdist of version $expected, found:"
+            ls dist
+            exit 1
+          fi
+          echo "Built version $expected"
+
+      - name: Install the wheel in a fresh environment
+        run: |
+          uv venv "$RUNNER_TEMP/check"
+          uv pip install --python "$RUNNER_TEMP/check" dist/*.whl
+          "$RUNNER_TEMP/check/bin/python" - "${TAG#v}" <<'EOF'
+          import importlib.metadata, sys
+          import fastmcp_seaworthy  # noqa: F401
+          installed = importlib.metadata.version("fastmcp-seaworthy")
+          assert installed == sys.argv[1], (installed, sys.argv[1])
+          print("Installed", installed)
+          EOF
+
+      - name: Create the GitHub Release
+        run: |
+          gh release create "$TAG" dist/* \
+            --verify-tag \
+            --title "${TAG#v}" \
+            --notes "Fork release ${TAG#v} of fastmcp-seaworthy, built from $(git rev-parse --short "$GITHUB_SHA").
+
+          Not published to PyPI. Install it from the fork's package index:
+
+          \`\`\`
+          uv pip install --index https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}/simple 'fastmcp-seaworthy==${TAG#v}'
+          \`\`\`"
+
+      - name: Regenerate the package index
+        # A release created with GITHUB_TOKEN triggers no workflow, so the index
+        # workflow is started explicitly, on main, which the github-pages
+        # environment allows to deploy.
+        run: gh workflow run fork-index.yml --ref main
