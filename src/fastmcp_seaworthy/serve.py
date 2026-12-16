@@ -342,13 +342,22 @@ class ServeOutcome:
             sse-starlette, from 3.2 on; with an older one it lasts the whole
             drain period and is counted here.
         forced: A second signal ended serving during the shutdown delay or
-            the drain period. A caller usually maps this to a failure exit
-            status.
+            the drain period, or ended the wait for ``on_shutdown_requested``.
+            A caller usually maps this to a failure exit status.
+        started: Serving began: the app's lifespan had started and the
+            listener was bound -- the point where ``on_started`` is called --
+            before any termination signal arrived. ``False`` when a first
+            signal came before that point, so the run ended without serving,
+            and when a uvicorn release that returns instead of exiting on a
+            failed lifespan stopped that way. Defaults to ``True``, so an
+            outcome built or compared without it still describes a server
+            that served.
     """
 
     signal: int | None = None
     cancelled_requests: int = 0
     forced: bool = False
+    started: bool = True
 
 
 class _Server(uvicorn.Server):
@@ -363,6 +372,17 @@ class _Server(uvicorn.Server):
     ``on_started`` is called at the end of uvicorn's startup, once the app's
     lifespan has started and the listener is bound; uvicorn leaves its
     startup without setting ``started`` when either fails.
+
+    A first signal that arrives before ``started`` is set aborts the start
+    instead: no delay, no ``on_started``, and ``serving_began`` stays
+    ``False``. Before uvicorn's startup has begun, the startup is skipped --
+    no lifespan, no bind. During it, uvicorn's startup runs to its end, since
+    nothing public stops it between the lifespan and the bind; the listener
+    is then closed before uvicorn's main loop, which is skipped, and uvicorn's
+    shutdown stops the lifespan. The first signal does not set
+    ``should_exit`` while uvicorn's startup runs: up to 0.40 at least,
+    uvicorn returns at once when it finds it set after its startup, without
+    closing the listener or stopping the lifespan.
 
     The signals are not raised again once serving has ended, as uvicorn does
     with the ones it captured: ``serve_http`` returns a :class:`ServeOutcome`
@@ -383,6 +403,12 @@ class _Server(uvicorn.Server):
         self._on_shutdown_requested = on_shutdown_requested
         self._on_started = on_started
         self._shutdown_delay = shutdown_delay
+        self.serving_began = False
+        # A first signal came before ``started`` was set.
+        self._start_aborted = False
+        # Set once on_shutdown_requested has returned, or a second signal
+        # ended the wait for it.
+        self._requested = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closing: asyncio.Task[None] | None = None
         self._forcing: asyncio.Task[None] | None = None
@@ -398,12 +424,36 @@ class _Server(uvicorn.Server):
                     task.cancel()
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        if self._start_aborted:
+            # Nothing has started yet, so nothing is started at all. With
+            # ``should_exit`` set and ``started`` not, uvicorn skips its main
+            # loop and its shutdown.
+            await self._requested.wait()
+            self.should_exit = True
+            return
         # When the lifespan or the bind fails, uvicorn returns from here or
         # calls sys.exit() -- which, depends on its version -- but never sets
         # ``started``: only a server that serves gets the callback.
         await super().startup(sockets)
-        if self.started and self._on_started is not None:
-            await self._notify_started(self._on_started)
+        if self._start_aborted:
+            # The signal came during the startup. Stop listening before
+            # anything else, then wait for on_shutdown_requested; main_loop
+            # returns at once and uvicorn's shutdown stops the lifespan.
+            if self.started:
+                for server in self.servers:
+                    server.close()
+            await self._requested.wait()
+            return
+        if self.started:
+            self.serving_began = True
+            if self._on_started is not None:
+                await self._notify_started(self._on_started)
+
+    async def main_loop(self) -> None:
+        if self._start_aborted:
+            self.should_exit = True
+            return
+        await super().main_loop()
 
     def _addresses(self) -> tuple[tuple[str, int], ...]:
         """The ``(host, port)`` of every TCP listener, as bound.
@@ -440,6 +490,7 @@ class _Server(uvicorn.Server):
         # the event loop, which the call below also wakes up.
         if self.signal is None and self._loop is not None:
             self.signal = sig
+            self._start_aborted = not self.started
             self._loop.call_soon_threadsafe(self._begin_closing)
             return
         # A second signal: no more waiting, for the delay or for requests.
@@ -452,6 +503,7 @@ class _Server(uvicorn.Server):
             self._loop.call_soon_threadsafe(self._begin_forcing)
 
     def _begin_forcing(self) -> None:
+        self._requested.set()
         if self._starting is not None:
             self._starting.cancel()
         if self._forcing is None:
@@ -489,6 +541,10 @@ class _Server(uvicorn.Server):
                 logger.exception(
                     "on_shutdown_requested failed; the shutdown goes on regardless"
                 )
+        self._requested.set()
+        if self._start_aborted:
+            # Nothing to delay: serving never began, and startup() ends it.
+            return
         if self._shutdown_delay > 0 and not self.should_exit:
             await asyncio.sleep(self._shutdown_delay)
         self.should_exit = True
@@ -1025,7 +1081,10 @@ async def serve_http(
             platform stops sending traffic. It must return promptly: nothing
             bounds the wait, and the shutdown goes no further until it has
             returned or a second signal forces the end. An exception in it is
-            logged and does not stop the shutdown.
+            logged and does not stop the shutdown. Also called for a signal
+            that aborts the start, before serving begins: the function then
+            returns only once it has, but a listener bound meanwhile is
+            closed without waiting for it.
         on_started: Called once the server is serving: after the app's
             lifespan has started and the listener is bound, before uvicorn's
             main loop. Receives the ``(host, port)`` of every listener as
@@ -1033,15 +1092,18 @@ async def serve_http(
             host comes without brackets, and a Unix-domain listener is left
             out. Awaited if it returns an awaitable; requests are already
             being served meanwhile. Never called when the lifespan or the
-            bind fails. The place to log or record "started". It must return
-            promptly: nothing bounds the wait but a second signal, which
-            cancels it. An exception in it is logged and serving goes on.
+            bind fails, nor after a termination signal that came before this
+            point, since serving then never begins. The place to log or
+            record "started". It must return promptly: nothing bounds the
+            wait but a second signal, which cancels it. An exception in it is
+            logged and serving goes on.
         shutdown_delay: Seconds the server keeps accepting and serving new
             requests after the first signal, before it closes its listener.
             On Kubernetes a pod that receives ``SIGTERM`` leaves the Service
             endpoints only a moment later; a server that closes at once
             refuses the requests still routed to it. ``0``, the default,
-            closes at once.
+            closes at once. Does not apply to a signal that arrives before
+            serving begins: there is nothing to keep serving.
         drain_timeout: Seconds the requests in flight get to finish once the
             listener is closed; those still running then are cancelled.
             ``None`` keeps 2 seconds, as ``FastMCP.run_http_async`` has it.
@@ -1058,11 +1120,24 @@ async def serve_http(
         at once. The signals are handled here and not raised again
         afterwards: the function returns, and the caller decides how the
         process exits. The handlers are uvicorn's, which installs them only
-        on the main thread.
+        on the main thread, once ``serve_http`` hands over to uvicorn: after
+        the store is opened and the server's lifespan has started.
+
+        A first signal that arrives before serving begins -- before the
+        point where ``on_started`` would be called -- aborts the start
+        instead: ``on_shutdown_requested`` is called and awaited as above,
+        ``shutdown_delay`` does not apply, ``on_started`` is not called, and
+        no request is served. A signal before uvicorn's startup skips the
+        startup: the app's lifespan does not start and nothing is bound. A
+        signal during it, while the app's lifespan starts, lets uvicorn bind
+        the listener, which is closed again at once, before uvicorn's main
+        loop; the app's lifespan is then shut down as after any run. The
+        returned outcome has ``started=False``. A second signal ends the wait
+        for ``on_shutdown_requested`` here too.
 
     Returns:
-        The signal that ended serving, the number of requests cancelled, and
-        whether a second signal forced the end.
+        The signal that ended serving, the number of requests cancelled,
+        whether a second signal forced the end, and whether serving began.
 
     Raises:
         ValueError: For an argument :func:`build_host_router` refuses, for
@@ -1175,4 +1250,5 @@ async def serve_http(
                     signal=uvicorn_server.signal,
                     cancelled_requests=cancelled,
                     forced=uvicorn_server.forced,
+                    started=uvicorn_server.serving_began,
                 )
