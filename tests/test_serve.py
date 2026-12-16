@@ -51,6 +51,7 @@ def fake_uvicorn():
         server_cls.return_value.serve = AsyncMock()
         server_cls.return_value.signal = None
         server_cls.return_value.forced = False
+        server_cls.return_value.serving_began = True
         yield uvicorn_mod
 
 
@@ -1370,12 +1371,13 @@ class TestOnStarted:
 
         # uvicorn up to 0.40 at least returns without serving; newer
         # releases exit. Neither sets ``started``.
+        outcomes: list[serve.ServeOutcome] = []
         with (
             patch.object(serve, "build_app", with_a_broken_child),
             harmless_signals(),
             suppress(SystemExit),
         ):
-            await serve.serve_http(
+            outcome = await serve.serve_http(
                 FastMCP(name="s"),
                 [PRIMARY],
                 lambda _: None,
@@ -1385,9 +1387,11 @@ class TestOnStarted:
                 uvicorn_config={"log_level": "critical"},
                 on_started=calls.append,
             )
+            outcomes.append(outcome)
 
         assert entered == ["lifespan"]
         assert calls == []
+        assert all(not outcome.started for outcome in outcomes)
 
     async def test_the_callback_reaches_uvicorn(self):
         with (
@@ -1404,6 +1408,261 @@ class TestOnStarted:
             )
 
         assert uvicorn_mod.Server.call_args.kwargs["on_started"] is print
+
+
+class SignalledEarly:
+    """``serve_http`` for real, with a termination signal raised before
+    serving begins: as uvicorn's startup is entered, or while the app's
+    lifespan starts. Records what a test asserts on: the server, whether
+    uvicorn's main loop ever ticked, and when the first hostname's app
+    started and stopped."""
+
+    BEFORE = "before the startup"
+    DURING = "during the startup"
+
+    def __init__(self, when: str, sig: int = signal.SIGTERM) -> None:
+        self.when = when
+        self.sig = sig
+        self.created: list[serve._Server] = []
+        self.ticks: list[int] = []
+        self.lifespan: list[str] = []
+
+    @property
+    def server(self) -> serve._Server:
+        (server,) = self.created
+        return server
+
+    @asynccontextmanager
+    async def serving(self, **kwargs):
+        """Yields the task running ``serve_http``. Leaving the block awaits
+        it, forcing the end first if a test left it waiting."""
+        recorder = self
+        build_app = serve.build_app
+
+        class Early(serve._Server):
+            def __init__(self, config, **options):
+                super().__init__(config, **options)
+                recorder.created.append(self)
+
+            async def startup(self, sockets=None):
+                if recorder.when == SignalledEarly.BEFORE:
+                    signal.raise_signal(recorder.sig)
+                await super().startup(sockets)
+
+            async def on_tick(self, counter: int) -> bool:
+                recorder.ticks.append(counter)
+                return await super().on_tick(counter)
+
+        def signalled_in_the_lifespan(*args, **kw):
+            app = build_app(*args, **kw)
+            recorder.lifespan = _counting_lifespans(app)
+            child: Any = getattr(app, "_children")[0]  # noqa: B009
+            original = child.router.lifespan_context
+
+            def lifespan(inner):
+                if recorder.when == SignalledEarly.DURING:
+                    signal.raise_signal(recorder.sig)
+                return original(inner)
+
+            child.router.lifespan_context = lifespan
+            return app
+
+        config = {"log_level": "warning", **kwargs.pop("uvicorn_config", {})}
+        with (
+            patch.object(serve, "_Server", Early),
+            patch.object(serve, "build_app", signalled_in_the_lifespan),
+            harmless_signals(),
+        ):
+            task = asyncio.create_task(
+                serve.serve_http(
+                    FastMCP(name="s"),
+                    [PRIMARY],
+                    lambda _: None,
+                    host="127.0.0.1",
+                    port=0,
+                    show_banner=False,
+                    uvicorn_config=config,
+                    **kwargs,
+                )
+            )
+            try:
+                yield task
+            finally:
+                if not task.done():
+                    signal.raise_signal(signal.SIGTERM)
+                await asyncio.wait_for(task, timeout=30)
+
+
+EARLY = [SignalledEarly.BEFORE, SignalledEarly.DURING]
+
+
+class TestSignalBeforeServing:
+    """A first termination signal that arrives before serving began -- before
+    uvicorn's startup has set ``started`` -- ends the run without serving,
+    whatever the ``shutdown_delay``. Driven by real signals raised at a fixed
+    point of the startup and by what the callbacks see, never by time: a
+    delay is far longer than the test."""
+
+    @pytest.mark.parametrize("sig", TERMINATION_SIGNALS)
+    @pytest.mark.parametrize("shutdown_delay", [0, 3600])
+    async def test_before_the_startup_nothing_starts_and_nothing_is_bound(
+        self, sig, shutdown_delay
+    ):
+        early = SignalledEarly(SignalledEarly.BEFORE, sig)
+        requested: list[int] = []
+        started: list[Sequence[tuple[str, int]]] = []
+        async with early.serving(
+            shutdown_delay=shutdown_delay,
+            on_shutdown_requested=requested.append,
+            on_started=started.append,
+        ) as task:
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(signal=sig, started=False)
+        assert requested == [sig]
+        assert started == []
+        assert early.lifespan == []
+        assert not early.server.started
+        assert not hasattr(early.server, "servers")
+        assert early.ticks == []
+
+    @pytest.mark.parametrize("sig", TERMINATION_SIGNALS)
+    @pytest.mark.parametrize("shutdown_delay", [0, 3600])
+    async def test_during_the_startup_the_listener_closes_before_the_main_loop(
+        self, sig, shutdown_delay
+    ):
+        """uvicorn binds once the lifespan has started, and nothing public
+        stops it then; the listener is closed again before serving begins,
+        and the app's lifespan is shut down as after any run."""
+        early = SignalledEarly(SignalledEarly.DURING, sig)
+        requested: list[int] = []
+        started: list[Sequence[tuple[str, int]]] = []
+        async with early.serving(
+            shutdown_delay=shutdown_delay,
+            on_shutdown_requested=requested.append,
+            on_started=started.append,
+        ) as task:
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(signal=sig, started=False)
+        assert requested == [sig]
+        assert started == []
+        assert early.lifespan == ["start 0", "stop 0"]
+        assert not any(server.is_serving() for server in early.server.servers)
+        assert early.ticks == []
+
+    @pytest.mark.parametrize("when", EARLY)
+    async def test_an_awaitable_callback_is_awaited_before_it_returns(self, when):
+        early = SignalledEarly(when)
+        entered, proceed = asyncio.Event(), asyncio.Event()
+        returned: list[str] = []
+
+        async def on_shutdown_requested(_: int) -> None:
+            entered.set()
+            await proceed.wait()
+            returned.append("callback")
+
+        async with early.serving(
+            shutdown_delay=3600, on_shutdown_requested=on_shutdown_requested
+        ) as task:
+            await asyncio.wait_for(entered.wait(), timeout=30)
+            assert not task.done()
+            assert early.ticks == []
+
+            proceed.set()
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert returned == ["callback"]
+        assert outcome == serve.ServeOutcome(signal=signal.SIGTERM, started=False)
+        assert early.ticks == []
+
+    async def test_during_the_startup_nothing_is_served_while_the_callback_runs(
+        self,
+    ):
+        """The listener uvicorn binds after the signal is closed before the
+        callback is waited for, not once it has returned."""
+        early = SignalledEarly(SignalledEarly.DURING)
+        entered, proceed = asyncio.Event(), asyncio.Event()
+
+        async def on_shutdown_requested(_: int) -> None:
+            entered.set()
+            await proceed.wait()
+
+        async with early.serving(on_shutdown_requested=on_shutdown_requested) as task:
+            await asyncio.wait_for(entered.wait(), timeout=30)
+            while not early.server.started:
+                assert not task.done()
+                await asyncio.sleep(0.01)
+            assert not any(server.is_serving() for server in early.server.servers)
+            assert not task.done()
+
+            proceed.set()
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(signal=signal.SIGTERM, started=False)
+
+    @pytest.mark.parametrize("when", EARLY)
+    @pytest.mark.parametrize("second", TERMINATION_SIGNALS)
+    async def test_a_second_signal_ends_the_wait_for_a_callback_that_hangs(
+        self, when, second
+    ):
+        early = SignalledEarly(when)
+        called = asyncio.Event()
+
+        async def never_returns(_: int) -> None:
+            called.set()
+            await asyncio.Event().wait()
+
+        async with early.serving(
+            shutdown_delay=3600, on_shutdown_requested=never_returns
+        ) as task:
+            await asyncio.wait_for(called.wait(), timeout=30)
+            signal.raise_signal(second)
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(
+            signal=signal.SIGTERM, forced=True, started=False
+        )
+        assert early.ticks == []
+
+    async def test_a_signal_while_on_started_runs_keeps_the_delay(self):
+        """``started`` is set before ``on_started`` is called: serving has
+        begun, so the shutdown goes as after any later signal."""
+        held = Held()
+        entered, proceed, requested = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def on_started(_: Sequence[tuple[str, int]]) -> None:
+            entered.set()
+            await proceed.wait()
+
+        async with held.serving(
+            shutdown_delay=3600,
+            on_started=on_started,
+            on_shutdown_requested=lambda _: requested.set(),
+        ) as (url, _, task):
+            await asyncio.wait_for(entered.wait(), timeout=30)
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.wait_for(requested.wait(), timeout=30)
+            proceed.set()
+
+            served = await held.call(url, "ping")
+            assert served.status_code == 200
+
+            signal.raise_signal(signal.SIGTERM)
+            outcome = await asyncio.wait_for(task, timeout=30)
+
+        assert outcome == serve.ServeOutcome(
+            signal=signal.SIGTERM, forced=True, started=True
+        )
+
+    def test_an_outcome_built_without_started_is_a_server_that_served(self):
+        """The field came after the others, with a default that keeps an
+        outcome built or compared the way it was before."""
+        assert serve.ServeOutcome().started is True
+        assert serve.ServeOutcome(signal.SIGTERM, 1, True) == serve.ServeOutcome(
+            signal=signal.SIGTERM, cancelled_requests=1, forced=True, started=True
+        )
+        assert serve.ServeOutcome(started=False) != serve.ServeOutcome()
 
 
 SERVING_ONLY = {

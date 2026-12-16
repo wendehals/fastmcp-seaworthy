@@ -209,8 +209,10 @@ routes in the wrapper is the recommended setup on Kubernetes.
 
 `on_started(addresses)` is called once the server is serving: after the app's
 lifespan, and with it every hostname's session manager, has started, and after
-the listener is bound. It is never called when either fails, so it is the
-place to log or record that the server started:
+the listener is bound. It is never called when either fails, nor after a
+termination signal that aborted the start (see
+[Shutting down](#shutting-down)), so it is the place to log or record that the
+server started:
 
 ```python
 def started(addresses: Sequence[tuple[str, int]]) -> None:
@@ -249,6 +251,20 @@ that are still being routed to it. `serve_http` shuts down in steps instead:
    period and counts as cancelled.
 4. A second signal at any point ends serving at once.
 
+A first signal that arrives before serving has begun -- before the point
+where `on_started` would be called -- aborts the start instead of delaying
+it. `on_shutdown_requested` is still called and awaited, so a readiness
+probe can fail, but `shutdown_delay` does not apply, `on_started` is not
+called and no request is served. If the signal comes before uvicorn's startup,
+the app's lifespan does not start and nothing is bound. If it comes while the
+app's lifespan starts, uvicorn still binds the listener, which is closed
+again at once, before uvicorn's main loop; the app's lifespan is shut down as
+after any run. The outcome then reports `started=False`. A second signal
+ends the wait for `on_shutdown_requested` here too. `serve_http` handles
+signals from the moment it hands over to uvicorn, after the store is opened
+and the server's lifespan has started; a signal before that gets the
+process's previous handler.
+
 ```python
 import sys
 
@@ -274,7 +290,8 @@ sys.exit(1 if outcome.forced else 0)
 ```
 
 `serve_http` returns a `ServeOutcome` with the first signal, the number of
-requests cancelled and whether a second signal forced the end. It handles the
+requests cancelled, whether a second signal forced the end and whether serving
+began. It handles the
 signals itself and does not raise them again once serving has ended, so the
 process exits the way the caller says, here with status 0 after a clean
 shutdown. Without the keywords nothing is delayed and requests in flight get
@@ -955,9 +972,9 @@ Entries without an expiry, such as DCR client registrations, are kept.
 | `trusted_proxies` | `str \| Sequence[str] \| None` | The reverse proxies whose `X-Forwarded-Host`, `-For` and `-Proto` the router acts on: IP addresses, networks or `*`. Turns uvicorn's own proxy handling off; `None` leaves it as it is (see [Behind a reverse proxy](#behind-a-reverse-proxy)) |
 | `strict_hosts` | `bool` | Answer `421` to a request for a hostname that is none of the base URLs', or without one, instead of serving it from the canonical identity (see [Refusing other hostnames](#refusing-other-hostnames)) |
 | `wrap_app` | `Callable[[ASGIApp], ASGIApp] \| None` | Called once with the host router; the app it returns is served in the router's place and receives every HTTP and WebSocket request first, including those the router or FastMCP's Host/Origin guard reject. It never receives lifespan events, which go to the router directly (see [In front of host routing](#in-front-of-host-routing)) |
-| `on_shutdown_requested` | `Callable[[int], Awaitable[None] \| None] \| None` | Called with the signal number when the first termination signal arrives, and awaited if it returns an awaitable, before anything closes. It must return promptly: nothing bounds the wait but a second signal. An exception in it is logged and does not stop the shutdown (see [Shutting down](#shutting-down)) |
-| `on_started` | `Callable[[Sequence[tuple[str, int]]], Awaitable[None] \| None] \| None` | Called once the server is serving — after the app's lifespan has started and the listener is bound, never when either fails — with the `(host, port)` of every listener as bound (`port=0` resolved). Awaited if it returns an awaitable; a second signal cancels it. An exception in it is logged and serving goes on (see [Starting up](#starting-up)) |
-| `shutdown_delay` | `float` | Seconds the server keeps serving new requests after the first signal, before it closes its listener. Default `0` |
+| `on_shutdown_requested` | `Callable[[int], Awaitable[None] \| None] \| None` | Called with the signal number when the first termination signal arrives, and awaited if it returns an awaitable, before anything closes; also for a signal that aborts the start. It must return promptly: nothing bounds the wait but a second signal. An exception in it is logged and does not stop the shutdown (see [Shutting down](#shutting-down)) |
+| `on_started` | `Callable[[Sequence[tuple[str, int]]], Awaitable[None] \| None] \| None` | Called once the server is serving — after the app's lifespan has started and the listener is bound, never when either fails or a signal aborted the start — with the `(host, port)` of every listener as bound (`port=0` resolved). Awaited if it returns an awaitable; a second signal cancels it. An exception in it is logged and serving goes on (see [Starting up](#starting-up)) |
+| `shutdown_delay` | `float` | Seconds the server keeps serving new requests after the first signal, before it closes its listener. Not applied to a signal that arrives before serving began, which ends the run without serving. Default `0` |
 | `drain_timeout` | `float \| None` | Seconds requests in flight get to finish once the listener is closed; `None` keeps 2 seconds. A `ValueError` next to `timeout_graceful_shutdown` in `uvicorn_config` |
 
 The other keywords are those of `FastMCP.run_http_async`. With
@@ -1000,14 +1017,15 @@ router judges is the one the transport reports
 
 ### `ServeOutcome`
 
-`ServeOutcome(signal=None, cancelled_requests=0, forced=False)` — what
-`serve_http` returns. Frozen dataclass.
+`ServeOutcome(signal=None, cancelled_requests=0, forced=False, started=True)`
+— what `serve_http` returns. Frozen dataclass.
 
 | Attribute | Type | Description |
 | --- | --- | --- |
 | `signal` | `int \| None` | The first termination signal received; `None` if uvicorn stopped for another reason |
 | `cancelled_requests` | `int` | Requests still running when serving ended, cancelled at the end of the drain period or by a second signal |
-| `forced` | `bool` | Whether a second signal ended serving during the delay or the drain period |
+| `forced` | `bool` | Whether a second signal ended serving during the delay or the drain period, or ended the wait for `on_shutdown_requested` |
+| `started` | `bool` | Whether serving began: the app's lifespan had started and the listener was bound, where `on_started` is called, before any signal. `False` when a first signal aborted the start, and when a uvicorn release that returns on a failed lifespan stopped that way. Defaults to `True`, so an outcome built or compared without it describes a server that served |
 
 ### `build_host_router`
 
